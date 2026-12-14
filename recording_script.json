@@ -1,0 +1,27 @@
+[
+  {
+    "emotion": "neutral",
+    "direction": "Talk as you normally would.",
+    "text": "Hi, this is my normal speaking voice. I usually chat with friends while we play games or watch videos together. Today is a pretty ordinary day, so I'm just going to talk the way I always do."
+  },
+  {
+    "emotion": "happy",
+    "direction": "Smile while you speak.",
+    "text": "Oh, it's so good to hear from you! I had a really lovely morning. The sun was out, my coffee was perfect, and my favorite song came on just as I was leaving. Days like this make me smile."
+  },
+  {
+    "emotion": "excited",
+    "direction": "Speak fast and with lots of energy.",
+    "text": "No way, we actually did it! Did you see that last move? I can't believe that worked! Quick, get everyone back in here, because we are absolutely playing another round right now!"
+  },
+  {
+    "emotion": "sad",
+    "direction": "Slow down and speak softly.",
+    "text": "I was really looking forward to tonight, but I guess it isn't going to happen. It's been so quiet here all day. I miss how we used to stay up, just talking about nothing for hours."
+  },
+  {
+    "emotion": "angry",
+    "direction": "Sound firm and fed up, without shouting into the microphone.",
+    "text": "Are you serious right now? That's the third time this has happened! I asked you very clearly to wait for me, and you ran ahead anyway. I am completely done with this. Stop doing that!"
+  }
+]

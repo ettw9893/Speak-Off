@@ -58,7 +58,7 @@ class Recorder(tk.Tk):
         self.direction = tk.Label(self, fg="#666666")
         self.direction.pack(anchor="w")
         self.text = tk.Label(self, font=("Segoe UI", 14), wraplength=520,
-                             justify="left", width=48, height=6, anchor="w")
+                             justify="left", width=48, height=9, anchor="w")
         self.text.pack(pady=8)
 
         buttons = tk.Frame(self)

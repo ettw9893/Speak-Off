@@ -1,12 +1,22 @@
-"""My Voice Engine: status window (first version). Needs only standard Python."""
+"""My Voice Engine: the main window. Needs only standard Python.
+
+It runs the server that Izabela talks to, shows what is ready, and lets you
+try a voice and an emotion yourself.
+"""
 import csv
 import subprocess
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
+from tkinter import ttk
+
+import engine
+import server
 
 ROOT = Path(__file__).resolve().parent
 GREEN, RED, GREY = "#1a7f37", "#c62828", "#777777"
+FONT = "Segoe UI"
 
 
 def izabela_in(tasklist_csv):
@@ -28,21 +38,6 @@ def izabela_running():
     return izabela_in(out)
 
 
-def found(pattern):
-    # Programs live in bin, model files in models, recordings in voices/<name>.
-    folders = [ROOT / "models", ROOT / "bin", *(ROOT / "voices").glob("*")]
-    return any(any(folder.glob(pattern)) for folder in folders)
-
-
-CHECKS = [
-    ("Voice program (llama.cpp)", lambda: found("llama-tts.exe")),
-    ("Voice model (Q6_K)", lambda: found("voxcpm2-Q6_K.gguf")),
-    ("Companion file (mmproj)", lambda: found("mmproj-voxcpm2-F16.gguf")),
-    ("Neutral recording", lambda: found("neutral.wav")),
-    ("Excited recording", lambda: found("excited.wav")),
-]
-
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -50,24 +45,129 @@ class App(tk.Tk):
         self.resizable(False, False)
         self.configure(padx=24, pady=20)
 
-        tk.Label(self, text="My Voice Engine", font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        self.izabela = self._row("Izabela", pady=(14, 10))
-        self.rows = [(self._row(name), check) for name, check in CHECKS]
-        self.summary = tk.Label(self, font=("Segoe UI", 10), wraplength=360, justify="left")
-        self.summary.pack(anchor="w", pady=(14, 0))
-
-        self.running = None
+        self.running = None          # is Izabela running?
         self.checking = False
-        self.refresh()
+        self.speaking = False
+        self.news = None             # message from a background job, shown by poll()
+        self.server = None
 
-    def _row(self, name, pady=2):
+        tk.Label(self, text="My Voice Engine", font=(FONT, 18, "bold")).pack(anchor="w")
+
+        self.izabela = self.row("Izabela", pady=(14, 2))
+        self.engine_row = self.row("Voice server")
+        self.files = self.row("Voice files")
+        self.summary = tk.Label(self, font=(FONT, 10), wraplength=400, justify="left")
+        self.summary.pack(anchor="w", pady=(10, 0))
+
+        tk.Label(self, text="Address to put in Izabela (custom engine):",
+                 font=(FONT, 10)).pack(anchor="w", pady=(12, 0))
+        address = tk.Entry(self, font=(FONT, 11), width=34, justify="left")
+        address.insert(0, server.ADDRESS)
+        address.config(state="readonly")
+        address.pack(anchor="w")
+
+        ttk.Separator(self).pack(fill="x", pady=14)
+        tk.Label(self, text="Try a voice", font=(FONT, 13, "bold")).pack(anchor="w")
+
+        pick = tk.Frame(self)
+        pick.pack(anchor="w", pady=6)
+        tk.Label(pick, text="Voice", width=8, anchor="w", font=(FONT, 11)).grid(row=0, column=0)
+        self.person = ttk.Combobox(pick, state="readonly", width=22, font=(FONT, 11))
+        self.person.grid(row=0, column=1, pady=2)
+        self.person.bind("<<ComboboxSelected>>", lambda event: self.refresh_lists())
+        tk.Label(pick, text="Emotion", width=8, anchor="w", font=(FONT, 11)).grid(row=1, column=0)
+        self.emotion = ttk.Combobox(pick, state="readonly", width=22, font=(FONT, 11))
+        self.emotion.grid(row=1, column=1, pady=2)
+
+        self.text = tk.Entry(self, font=(FONT, 11), width=48)
+        self.text.insert(0, "Hello, this is a test of my voice.")
+        self.text.pack(anchor="w", pady=(4, 6))
+
+        buttons = tk.Frame(self)
+        buttons.pack(anchor="w")
+        self.speak_button = tk.Button(buttons, text="Speak", width=12, command=self.speak)
+        self.speak_button.pack(side="left", padx=(0, 6))
+        tk.Button(buttons, text="Record voice", width=12,
+                  command=self.open_recorder).pack(side="left")
+
+        self.message = tk.Label(self, font=(FONT, 10), wraplength=400, justify="left", fg=GREY)
+        self.message.pack(anchor="w", pady=(10, 0))
+
+        self.start_server()
+        self.refresh()
+        self.poll()
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    # ----- building blocks -----
+    def row(self, name, pady=2):
         frame = tk.Frame(self)
         frame.pack(fill="x", pady=pady)
-        tk.Label(frame, text=name, width=28, anchor="w", font=("Segoe UI", 11)).pack(side="left")
-        status = tk.Label(frame, text="Checking...", width=12, anchor="w",
-                          fg=GREY, font=("Segoe UI", 11, "bold"))
+        tk.Label(frame, text=name, width=18, anchor="w", font=(FONT, 11)).pack(side="left")
+        status = tk.Label(frame, text="Checking...", anchor="w", fg=GREY, font=(FONT, 11, "bold"))
         status.pack(side="left")
         return status
+
+    def start_server(self):
+        try:
+            self.server = server.start(log=self.tell)
+            self.engine_row.config(text="Running", fg=GREEN)
+        except OSError:
+            self.engine_row.config(text="Not started", fg=RED)
+            self.tell("Could not start the server. Is My Voice Engine already open?")
+
+    def tell(self, message):
+        """Called from background jobs. poll() shows it."""
+        self.news = message
+
+    def close(self):
+        if self.server:
+            self.server.shutdown()
+        self.destroy()
+
+    # ----- actions -----
+    def open_recorder(self):
+        subprocess.Popen([sys.executable, str(ROOT / "recorder.py")])
+
+    def speak(self):
+        if self.speaking:
+            return
+        voice = engine.voice_id(self.person.get(), self.emotion.get())
+        text = self.text.get()
+        self.speaking = True
+        self.speak_button.config(state="disabled")
+        self.message.config(text="Working... the first message can take a while.", fg=GREY)
+        threading.Thread(target=self.speak_job, args=(text, voice), daemon=True).start()
+
+    def speak_job(self, text, voice):
+        try:
+            import winsound
+            audio = engine.speak(text, voice)
+            self.tell("Playing.")
+            winsound.PlaySound(audio, winsound.SND_MEMORY)   # waits until it ends
+            self.tell("Done.")
+        except Exception as problem:
+            self.tell(f"Problem: {problem}")
+        self.speaking = False
+
+    # ----- keeping the window up to date -----
+    def poll(self):
+        """Show messages from background jobs (runs 3 times a second)."""
+        if self.news:
+            text, self.news = self.news, None
+            bad = text.startswith(("Problem", "Could not"))
+            self.message.config(text=text, fg=RED if bad else GREY)
+        self.speak_button.config(state="disabled" if self.speaking else "normal")
+        self.after(300, self.poll)
+
+    def refresh_lists(self):
+        people = list(engine.find_voices())
+        self.person.config(values=people)
+        if self.person.get() not in people:
+            self.person.set(people[0] if people else "")
+        choices = engine.emotion_choices(self.person.get())
+        self.emotion.config(values=choices)
+        if self.emotion.get() not in choices:
+            self.emotion.set("neutral")
 
     def _check_izabela(self):
         self.running = izabela_running()
@@ -78,24 +178,21 @@ class App(tk.Tk):
         if not self.checking:
             self.checking = True
             threading.Thread(target=self._check_izabela, daemon=True).start()
-
         text, colour = {True: ("Running", GREEN), False: ("Not running", RED),
                         None: ("Unknown", GREY)}[self.running]
         self.izabela.config(text=text, fg=colour)
 
-        missing = 0
-        for label, check in self.rows:
-            ok = check()
-            missing += not ok
-            label.config(text="Found" if ok else "Missing", fg=GREEN if ok else RED)
-
+        missing = engine.missing_files()
+        self.files.config(text="Ready" if not missing else "Missing",
+                          fg=GREEN if not missing else RED)
         if missing:
-            message = "Some files are missing. README.md says where they go."
+            message = "Missing: " + ", ".join(missing) + ". README.md says where they go."
         elif not self.running:
-            message = "Files are ready. Now open Izabela."
+            message = "Ready. Now open Izabela."
         else:
             message = "Everything is in place."
         self.summary.config(text=message)
+        self.refresh_lists()
         self.after(2000, self.refresh)
 
 

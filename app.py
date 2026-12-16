@@ -11,6 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
+import backend
 import engine
 import server
 
@@ -48,14 +49,20 @@ class App(tk.Tk):
         self.running = None          # is Izabela running?
         self.checking = False
         self.speaking = False
+        self.loading = False
         self.news = None             # message from a background job, shown by poll()
         self.server = None
 
         tk.Label(self, text="My Voice Engine", font=(FONT, 18, "bold")).pack(anchor="w")
 
         self.izabela = self.row("Izabela", pady=(14, 2))
-        self.engine_row = self.row("Voice server")
+        self.engine_row = self.row("Link for Izabela")
+        self.model_row = self.row("Voice model")
         self.files = self.row("Voice files")
+        self.cpu_only = tk.BooleanVar(value=bool(backend.load_settings().get("cpu_only")))
+        tk.Checkbutton(self, text="Use the processor only (slower, but leaves graphics memory for games)",
+                       variable=self.cpu_only, command=self.load_model,
+                       font=(FONT, 10)).pack(anchor="w", pady=(6, 0))
         self.summary = tk.Label(self, font=(FONT, 10), wraplength=400, justify="left")
         self.summary.pack(anchor="w", pady=(10, 0))
 
@@ -94,6 +101,7 @@ class App(tk.Tk):
         self.message.pack(anchor="w", pady=(10, 0))
 
         self.start_server()
+        self.load_model()
         self.refresh()
         self.poll()
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -118,10 +126,27 @@ class App(tk.Tk):
     def tell(self, message):
         """Called from background jobs. poll() shows it."""
         self.news = message
+        engine.log_line(message)
+
+    def load_model(self):
+        """(Re)load the voice model in the background. Takes a while."""
+        if self.loading:
+            return
+        self.loading = True
+        backend.save_settings({"cpu_only": self.cpu_only.get()})
+        threading.Thread(target=self.load_job, args=(self.cpu_only.get(),), daemon=True).start()
+
+    def load_job(self, cpu_only):
+        backend.stop()
+        engine.log_line("Loading the voice model" + (" (processor only)." if cpu_only else "."))
+        ok = backend.start(cpu_only=cpu_only)
+        engine.log_line("Voice model ready." if ok else f"Voice model failed: {backend.error}")
+        self.loading = False
 
     def close(self):
         if self.server:
             self.server.shutdown()
+        backend.stop()
         self.destroy()
 
     # ----- actions -----
@@ -182,11 +207,19 @@ class App(tk.Tk):
                         None: ("Unknown", GREY)}[self.running]
         self.izabela.config(text=text, fg=colour)
 
+        model = {"ready": ("Loaded", GREEN), "loading": ("Loading...", GREY),
+                 "failed": ("Not loaded", RED), "off": ("Not loaded", GREY)}[backend.state]
+        self.model_row.config(text=model[0], fg=model[1])
+
         missing = engine.missing_files()
         self.files.config(text="Ready" if not missing else "Missing",
                           fg=GREEN if not missing else RED)
         if missing:
             message = "Missing: " + ", ".join(missing) + ". README.md says where they go."
+        elif backend.state == "loading":
+            message = "Loading the voice model. The first time takes a while. Wait for \"Loaded\" before using Izabela."
+        elif backend.state == "failed":
+            message = f"The voice model did not load: {backend.error} Messages will use the slow way."
         elif not self.running:
             message = "Ready. Now open Izabela."
         else:

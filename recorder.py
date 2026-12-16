@@ -5,6 +5,7 @@ Windows only. Double-click record.bat to start it.
 import array
 import ctypes          # lets Python use features built into Windows
 import json            # reads the script file
+import sys             # lets a .bat file name a different script
 import tkinter as tk   # draws the window
 import wave            # reads .wav sound files
 import winsound        # plays .wav sound files
@@ -159,5 +160,5 @@ class Recorder(tk.Tk):
 
 
 if __name__ == "__main__":
-    script = (FOLDER / "recording_script.json").read_text(encoding="utf-8")
+    script = (FOLDER / (sys.argv[1] if len(sys.argv) > 1 else "recording_script.json")).read_text(encoding="utf-8")
     Recorder(json.loads(script)).mainloop()

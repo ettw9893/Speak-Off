@@ -59,10 +59,21 @@ class App(tk.Tk):
         self.engine_row = self.row("Link for Izabela")
         self.model_row = self.row("Voice model")
         self.files = self.row("Voice files")
-        self.cpu_only = tk.BooleanVar(value=bool(backend.load_settings().get("cpu_only")))
-        tk.Checkbutton(self, text="Use the processor only (slower, but leaves graphics memory for games)",
-                       variable=self.cpu_only, command=self.load_model,
-                       font=(FONT, 10)).pack(anchor="w", pady=(6, 0))
+        tk.Label(self, text="Voice engine:", font=(FONT, 10)).pack(anchor="w", pady=(8, 0))
+        self.which = ttk.Combobox(self, state="readonly", width=46, font=(FONT, 10),
+                                  values=[p["label"] for p in backend.PROFILES.values()])
+        self.which.set(backend.profile()["label"])
+        self.which.pack(anchor="w")
+        self.which.bind("<<ComboboxSelected>>", lambda event: self.load_model())
+        tk.Label(self, text="Run it on (VoxCPM2 only; Pocket TTS always uses the processor):",
+                 font=(FONT, 10)).pack(anchor="w", pady=(6, 0))
+        self.where = ttk.Combobox(self, state="readonly", width=46, font=(FONT, 10),
+                                  values=list(backend.MODES.values()))
+        self.where.set(backend.MODES[backend.current_mode() if backend.profile()["mode"] is None
+                                     else "gpu"])
+        self.where.pack(anchor="w")
+        self.where.bind("<<ComboboxSelected>>", lambda event: self.load_model())
+        self.show_where()
         self.summary = tk.Label(self, font=(FONT, 10), wraplength=400, justify="left")
         self.summary.pack(anchor="w", pady=(10, 0))
 
@@ -100,6 +111,7 @@ class App(tk.Tk):
         self.message = tk.Label(self, font=(FONT, 10), wraplength=400, justify="left", fg=GREY)
         self.message.pack(anchor="w", pady=(10, 0))
 
+        backend.on_log = engine.log_line
         self.start_server()
         self.load_model()
         self.refresh()
@@ -133,13 +145,20 @@ class App(tk.Tk):
         if self.loading:
             return
         self.loading = True
-        backend.save_settings({"cpu_only": self.cpu_only.get()})
-        threading.Thread(target=self.load_job, args=(self.cpu_only.get(),), daemon=True).start()
+        engine_key = next(k for k, p in backend.PROFILES.items() if p["label"] == self.which.get())
+        chosen = next(k for k, label in backend.MODES.items() if label == self.where.get())
+        backend.save_settings({"engine": engine_key, "mode": chosen})
+        self.show_where()
+        threading.Thread(target=self.load_job, args=(backend.current_mode(),), daemon=True).start()
 
-    def load_job(self, cpu_only):
+    def show_where(self):
+        """The 'run it on' choice only matters for VoxCPM2."""
+        self.where.config(state="readonly" if backend.profile()["mode"] is None else "disabled")
+
+    def load_job(self, mode):
         backend.stop()
-        engine.log_line("Loading the voice model" + (" (processor only)." if cpu_only else "."))
-        ok = backend.start(cpu_only=cpu_only)
+        engine.log_line(f"Loading the voice model ({backend.current_engine()}, mode: {mode}).")
+        ok = backend.start(mode=mode)
         engine.log_line("Voice model ready." if ok else f"Voice model failed: {backend.error}")
         self.loading = False
 

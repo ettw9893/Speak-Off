@@ -16,11 +16,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SERVER_EXE = "llama-server.exe"
-MODEL = "voxcpm2-Q6_K.gguf"
-MMPROJ = "mmproj-voxcpm2-F16.gguf"
+
+# The voice engines we can run. "directions": can the text start with a style like (happy, cheerful)?
+PROFILES = {
+    "pocket": {"label": "Pocket TTS (light, runs on the processor)",
+               "model": "pocket-tts-en.gguf", "mmproj": "mmproj-pocket-tts-en.gguf",
+               "directions": False, "mode": "cpu"},
+    "voxcpm2": {"label": "VoxCPM2 (best quality, heavy)",
+                "model": "voxcpm2-Q6_K.gguf", "mmproj": "mmproj-voxcpm2-F16.gguf",
+                "directions": True, "mode": None},   # None = the person chooses
+}
 PORT = 8114
 URL = f"http://127.0.0.1:{PORT}"
 READY_TIMEOUT = 240      # seconds to wait for the model to load
+
+on_log = lambda message: None   # the window can plug in a function that saves messages
 
 state = "off"            # off, loading, ready or failed
 error = ""               # why it failed
@@ -54,31 +64,114 @@ def _healthy():
         return False
 
 
-def command(root=ROOT, cpu_only=False):
+MODES = {"gpu": "Graphics card (fastest, most memory)",
+         "mixed": "Mixed (less graphics memory)",
+         "cpu": "Processor only (slowest, no graphics memory)"}
+
+
+def current_engine(root=ROOT):
+    saved = load_settings(root).get("engine")
+    return saved if saved in PROFILES else "pocket"
+
+
+def profile(root=ROOT):
+    return PROFILES[current_engine(root)]
+
+
+def current_mode(root=ROOT):
+    """Where the model runs. Pocket TTS always runs on the processor."""
+    if profile(root)["mode"]:
+        return profile(root)["mode"]
+    saved = load_settings(root)
+    if saved.get("mode") in MODES:
+        return saved["mode"]
+    return "cpu" if saved.get("cpu_only") else "gpu"   # older settings file
+
+
+def alias_for(root=ROOT, mode=None):
+    """The name we give the running model, e.g. voice-pocket-cpu. It tells us what is loaded."""
+    return f"voice-{current_engine(root)}-{mode or current_mode(root)}"
+
+
+def running_alias():
+    """The name of the model running on our port, or None if it can not be read."""
+    try:
+        with urllib.request.urlopen(URL + "/v1/models", timeout=3) as answer:
+            return json.loads(answer.read())["data"][0]["id"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+def pid_on_port(port=PORT, netstat_text=None):
+    """The program number (PID) listening on our port. Windows only."""
+    if netstat_text is None:
+        try:
+            netstat_text = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    for line in netstat_text.splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[0] == "TCP" and parts[1].endswith(f":{port}")
+                and parts[3] == "LISTENING" and parts[4].isdigit()):
+            return int(parts[4])
+    return None
+
+
+def _evict_leftover():
+    """Stop a voice model that an earlier run left behind. True if our port is now free."""
+    alias = running_alias()
+    ours = alias is not None and (alias.startswith("voice-") or alias == "voxcpm2")
+    pid = pid_on_port()
+    if not ours or not pid:
+        return False            # not ours (or we can not tell): never touch it
+    on_log(f"Stopping a leftover voice model ({alias}, program {pid}).")
+    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for _ in range(20):
+        if not _healthy():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def command(root=ROOT, mode="gpu"):
     root = Path(root)
     cmd = [str(root / "bin" / SERVER_EXE),
-           "--model", str(root / "models" / MODEL),
-           "--mmproj", str(root / "models" / MMPROJ),
+           "--model", str(root / "models" / profile(root)["model"]),
+           "--mmproj", str(root / "models" / profile(root)["mmproj"]),
            "--parallel", "1",        # one message at a time: a second slot only wastes memory
            "--ctx-size", "8192",     # plenty for one message, far less memory than the default
-           "--host", "127.0.0.1", "--port", str(PORT), "--alias", "voxcpm2"]
-    if cpu_only:
-        cmd += ["--device", "none", "--n-gpu-layers", "0", "--no-mmproj-offload",
-                "--threads", str(max(4, (os.cpu_count() or 8) // 2))]
+           "--host", "127.0.0.1", "--port", str(PORT), "--alias", alias_for(root, mode)]
+    if mode == "cpu":
+        cmd += ["--device", "none", "--n-gpu-layers", "0", "--no-mmproj-offload"]
+    elif mode == "mixed":    # main model on the graphics card, the audio part on the processor
+        cmd += ["--n-gpu-layers", "99", "--no-mmproj-offload"]
     else:
         cmd += ["--n-gpu-layers", "99"]
+    if mode != "gpu":
+        cmd += ["--threads", str(max(4, (os.cpu_count() or 8) // 2))]
     return cmd
 
 
-def start(root=ROOT, cpu_only=False):
+def start(root=ROOT, mode=None):
     """Start the model and wait until it is loaded. True if it is ready."""
     global state, error, _process, _started_by_us
     with _control:
         state, error = "loading", ""
-        if _healthy():                      # left over from last time: use it
-            state = "ready"
-            return True
-        cmd = command(root, cpu_only)
+        mode = mode or current_mode(root)
+        if _healthy():                      # something is already running on our port
+            if running_alias() == alias_for(root, mode):
+                on_log("A matching voice model was already running; using it.")
+                state = "ready"
+                return True
+            if not _evict_leftover():
+                state = "failed"
+                error = (f"Another program is already using port {PORT}, "
+                         "so the voice model could not start.")
+                return False
+        cmd = command(root, mode)
         for needed in (cmd[0], cmd[2], cmd[4]):   # program, model, mmproj
             if not Path(needed).exists():
                 state, error = "failed", f"Missing {Path(needed).name}"

@@ -17,8 +17,6 @@ import backend
 
 ROOT = Path(__file__).resolve().parent
 TTS_EXE = "llama-tts.exe"
-MODEL = backend.MODEL
-MMPROJ = backend.MMPROJ
 TIMEOUT = 180   # seconds to wait for one message before giving up
 
 # Used when an emotion has no recording: the neutral recording is used
@@ -82,7 +80,7 @@ def find_voices(root=ROOT):
 def emotion_choices(person, root=ROOT):
     """Emotions to offer for one person: recorded ones, then the standard ones."""
     recorded = list(find_voices(root).get(person, {}))
-    rest = [e for e in DIRECTIONS if e not in recorded]
+    rest = [e for e in DIRECTIONS if e not in recorded] if backend.profile(root)["directions"] else []
     return ["neutral"] + [e for e in recorded + rest if e != "neutral"]
 
 
@@ -112,6 +110,8 @@ def resolve(voice, root=ROOT):
     if emotion in clips:
         return clips[emotion], ""
     base = clips.get("neutral") or next(iter(clips.values()))
+    if not backend.profile(root)["directions"]:   # this engine would read a direction out loud
+        return base, ""
     return base, DIRECTIONS.get(emotion, "")
 
 
@@ -121,7 +121,7 @@ def missing_files(root=ROOT):
     missing = []
     if not any((root / "bin" / exe).exists() for exe in (backend.SERVER_EXE, TTS_EXE)):
         missing.append("bin/" + backend.SERVER_EXE)
-    for name in (MODEL, MMPROJ):
+    for name in (backend.profile(root)["model"], backend.profile(root)["mmproj"]):
         if not (root / "models" / name).exists():
             missing.append("models/" + name)
     if not find_voices(root):
@@ -186,9 +186,11 @@ def _speak_with_program(text, direction, clip, root):
     """Slow way: start llama-tts.exe for this one message (loads the model each time)."""
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "speech.wav"
-        command = [str(root / "bin" / TTS_EXE),
-                   "-m", str(root / "models" / MODEL),
-                   "-mm", str(root / "models" / MMPROJ),
+        extra = ["--device", "none", "--n-gpu-layers", "0", "--no-mmproj-offload"] \
+            if backend.current_mode(root) == "cpu" else []
+        command = [str(root / "bin" / TTS_EXE), *extra,
+                   "-m", str(root / "models" / backend.profile(root)["model"]),
+                   "-mm", str(root / "models" / backend.profile(root)["mmproj"]),
                    "--tts-speaker-file", str(clip),
                    "-p", direction + text,
                    "--output", str(out)]
@@ -212,7 +214,11 @@ def speak(text, voice, root=ROOT):
     try:
         with _one_at_a_time:
             if backend.state == "ready":
-                audio = _speak_with_model(text, direction, clip)
+                try:
+                    audio = _speak_with_model(text, direction, clip)
+                except RuntimeError as problem:   # the model errored: try the slow way once
+                    log_line(f"Loaded model failed ({problem}); using the slow way for this message.")
+                    audio = _speak_with_program(text, direction, clip, root)
             elif backend.state == "loading":
                 raise RuntimeError("The voice model is still loading. Try again in a minute.")
             else:   # not running: fall back to the slow way

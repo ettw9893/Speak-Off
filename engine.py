@@ -49,10 +49,14 @@ def log_line(message):
         pass
 
 
+NEUTRAL_NAMES = ("neutral", "stella")   # recordings with these names are the plain, everyday voice
+
+
 def emotion_of(clip_name):
-    """happy_2 -> happy"""
+    """happy_2 -> happy, and stella -> neutral"""
     head, _, tail = clip_name.rpartition("_")
-    return head if head and tail.isdigit() else clip_name
+    name = head if head and tail.isdigit() else clip_name
+    return "neutral" if name.lower() in NEUTRAL_NAMES else name
 
 
 def find_voices(root=ROOT):
@@ -68,10 +72,15 @@ def find_voices(root=ROOT):
     for person in sorted(folder.iterdir()):
         if not person.is_dir():
             continue
+        wavs = [w for w in sorted(person.glob("*.wav")) if w.with_suffix(".txt").exists()]
         clips = {}
-        for wav in sorted(person.glob("*.wav")):
-            if wav.with_suffix(".txt").exists():
-                clips.setdefault(emotion_of(wav.stem), wav)   # first one wins
+        for wav in wavs:
+            clips.setdefault(emotion_of(wav.stem), wav)   # first one wins
+        for wav in wavs:                    # the Stella passage beats any older neutral recording
+            if wav.stem.lower() == "stella":
+                clips["neutral"] = wav
+        if len(clips) == 1:                 # a single recording is the plain voice, whatever it is called
+            clips = {"neutral": next(iter(clips.values()))}
         if clips:
             voices[person.name] = clips
     return voices

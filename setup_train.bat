@@ -45,6 +45,9 @@ echo Installing PyTorch with CUDA (big download, be patient)...
 if errorlevel 1 goto fail
 
 echo Installing VoxCPM and helpers...
+rem The GitHub zip has no version info, so we tell pip the version ourselves.
+set SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VOXCPM=2.0.0
+set VCS_VERSIONING_PRETEND_VERSION_FOR_VOXCPM=2.0.0
 "env_train\Scripts\python.exe" -m pip install -e voxcpm_repo
 if errorlevel 1 goto fail
 "env_train\Scripts\python.exe" -m pip install tensorboardX argbind transformers librosa safetensors huggingface_hub pyyaml

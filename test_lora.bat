@@ -1,17 +1,18 @@
 @echo off
-rem Speaks one sentence using a trained checkpoint. Output: lora_test.wav
+rem Makes test clips from every checkpoint. Results: lora_tests\YourName\
 cd /d "%~dp0"
-set /p NAME=Voice name:
-echo.
-echo Saved checkpoints:
-dir /b "lora_ckpt\%NAME%"
-echo.
-set /p STEP=Which step folder to test, e.g. step_0000100:
-set /p TXT=Sentence to say:
+set NAME=%~1
+if "%NAME%"=="" set /p NAME=Voice name:
+set /p TXT=Sentence to say (or just press Enter):
 
-cd voxcpm_repo
-"..\env_train\Scripts\python.exe" scripts\test_voxcpm_lora_infer.py --lora_ckpt "..\lora_ckpt\%NAME%\%STEP%" --text "%TXT%" --output "..\lora_test.wav"
-cd ..
+if not exist "env_train\Scripts\python.exe" goto nosetup
+"env_train\Scripts\python.exe" test_lora.py "%NAME%" "%TXT%"
 echo.
-echo If it worked, open lora_test.wav
+if exist "lora_tests\%NAME%" start "" "lora_tests\%NAME%"
 pause
+exit /b 0
+
+:nosetup
+echo Run setup_train.bat first.
+pause
+exit /b 1

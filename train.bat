@@ -10,12 +10,14 @@ set MODE=%~2
 if not exist "env_train\Scripts\python.exe" goto nosetup
 if not exist "voices\%NAME%\train\train.jsonl" goto nodata
 
+"env_train\Scripts\python.exe" patch_train.py
+if errorlevel 1 goto fail
 "env_train\Scripts\python.exe" make_config.py "%NAME%" %MODE%
 if errorlevel 1 goto fail
 
 echo.
 echo Training started. Close other programs that use the GPU (games, Izabela, llama-server).
-echo Checkpoints appear in lora_ckpt\%NAME%\ every 50 steps.
+echo A checkpoint is saved after every pass over your clips, in lora_ckpt\%NAME%\
 echo.
 cd voxcpm_repo
 "..\env_train\Scripts\python.exe" scripts\train_voxcpm_finetune.py --config_path "..\train_config.yaml"

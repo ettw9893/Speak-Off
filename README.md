@@ -37,6 +37,29 @@ Izabela Next. This is an early version. It is a separate program, not a fork of 
 - **Footer:** the engine, where it runs (graphics card, mixed or processor), graphics memory in use (the whole card, all programs), and whether the model is loaded.
 - Click the address at the top to copy it for Izabela's custom engine setting.
 
+## Qwen3-TTS (the middle engine)
+
+Three engines are in the footer: **Pocket TTS** (fastest), **Qwen3-TTS 0.6B** (in between) and **VoxCPM2** (best quality, heaviest).
+Qwen3-TTS does not run on llama.cpp. Its files are made for a different program, [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)
+(MIT licence), so it has its own setup:
+
+1. Get `tts-server.exe` and `qwen-codec.exe`. The project page did not show a ready-made Windows download when I looked
+   (check its Releases tab). Otherwise build it with its `buildcuda.cmd` (needs CMake, Visual Studio Build Tools and the CUDA Toolkit).
+2. Put both `.exe` files and every `.dll` from that build in `bin\qwen`. Keep them apart from the llama.cpp files in `bin`:
+   the two programs ship different versions of the same DLLs.
+3. From https://huggingface.co/CC-TM/Qwen3-TTS-GGUF put these in `models` (the names must start like this):
+   - `qwen-talker-0.6b-base-....gguf` (for example `Q4_K_M` or `Q8_0`)
+   - `qwen-tokenizer-12hz-....gguf` (for example `Q8_0` or `F32`)
+   If you have several, `Q8_0` is used first, then `Q4_K_M`, `BF16`, `F32`. To force one, name it in `voices/settings.json`
+   as `"qwen_talker"` / `"qwen_codec"`.
+4. Pick **Qwen3-TTS 0.6B** in the footer. The first time, your recording is turned into voice files once
+   (kept in `cache`), so the first message is slower. After that, messages do not re-read the recording.
+
+Good to know: it needs the transcript `.txt` next to each recording (the recorder makes it). The *Voice sample* slider does nothing
+for Qwen3-TTS. Emotions work only from clips you recorded (it cannot be told "(happy)" in the text). The language is English;
+change it with `"qwen_language"` in `voices/settings.json`. It can run on the graphics card or the processor, not Mixed.
+Its messages go to `qwen_server.log`. Windows may ask once about the firewall.
+
 ## Making the .exe
 
 1. Double-click `build_exe.bat`. It installs PyInstaller and builds `MyVoiceEngine.exe` (a minute or two).

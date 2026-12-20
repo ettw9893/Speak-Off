@@ -139,11 +139,21 @@ def missing_files(root=ROOT):
     """Names of things that still need to be put in place (empty list = ready)."""
     root = Path(root)
     missing = []
-    if not any((root / "bin" / exe).exists() for exe in (backend.SERVER_EXE, TTS_EXE)):
-        missing.append("bin/" + backend.SERVER_EXE)
-    for name in (backend.profile(root)["model"], backend.profile(root)["mmproj"]):
-        if not (root / "models" / name).exists():
-            missing.append("models/" + name)
+    if backend.kind(root) == "qwen":
+        for exe in (backend.QWEN_EXE, backend.QWEN_CODEC_EXE):
+            if not backend.qwen_exe(exe, root).exists():
+                missing.append("bin/qwen/" + exe)
+        talker, codec = backend.qwen_files(root)
+        if not talker:
+            missing.append("models/qwen-talker-0.6b-base-....gguf")
+        if not codec:
+            missing.append("models/qwen-tokenizer-12hz-....gguf")
+    else:
+        if not any((root / "bin" / exe).exists() for exe in (backend.SERVER_EXE, TTS_EXE)):
+            missing.append("bin/" + backend.SERVER_EXE)
+        for name in (backend.profile(root)["model"], backend.profile(root)["mmproj"]):
+            if not (root / "models" / name).exists():
+                missing.append("models/" + name)
     if not find_voices(root):
         missing.append("a recording (run record.bat)")
     return missing
@@ -215,6 +225,42 @@ def reference_b64(clip, root=ROOT):
     return text
 
 
+def to_24k_mono_wav(clip):
+    """The recording as 24 kHz, mono, 16-bit .wav bytes (what Qwen3-TTS works with).
+    Anything this can not convert is passed on unchanged."""
+    try:
+        with wave.open(str(clip), "rb") as source:
+            rate, channels, width = source.getframerate(), source.getnchannels(), source.getsampwidth()
+            raw = source.readframes(source.getnframes())
+        if width != 2 or rate <= 0:
+            return Path(clip).read_bytes()
+        samples = array.array("h", raw[:len(raw) // 2 * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        if channels > 1:
+            samples = array.array("h", [sum(samples[i:i + channels]) // channels
+                                        for i in range(0, len(samples) - channels + 1, channels)])
+        if rate != 24000:
+            ratio = rate / 24000
+            squeezed = array.array("h")
+            for i in range(int(len(samples) / ratio)):
+                first = int(i * ratio)
+                chunk = samples[first:max(first + 1, int((i + 1) * ratio))]
+                squeezed.append(sum(chunk) // len(chunk))
+            samples = squeezed
+        if sys.byteorder == "big":
+            samples.byteswap()
+        out = io.BytesIO()
+        with wave.open(out, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(24000)
+            target.writeframes(samples.tobytes())
+        return out.getvalue()
+    except (wave.Error, EOFError, OSError):
+        return Path(clip).read_bytes()
+
+
 def seconds_in(audio):
     """Length of a .wav in seconds, or None if it can not be worked out."""
     try:
@@ -231,15 +277,22 @@ def seconds_in(audio):
         return None
 
 
+def _render(text, direction, clip, seed, root=ROOT):
+    """One take from whichever engine is loaded."""
+    if backend.kind(root) == "qwen":
+        voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
+        return backend.qwen_speech(voice, direction + text, seed, root)
+    return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
+                        "seed": seed})
+
+
 def _speak_with_model(text, direction, clip, root=ROOT):
     """Use the model that is already loaded. Re-render a runaway take."""
-    reference = reference_b64(clip, root)
     words = len(text.split())
     best = None
     for attempt in range(RETRIES + 1):
         seed = SEED + attempt
-        audio = backend.tts({"input": direction + text, "speaker_ref_b64": reference,
-                             "seed": seed})
+        audio = _render(text, direction, clip, seed, root)
         length = seconds_in(audio)
         if words < 3 or length is None:
             return audio                      # too short to judge
@@ -288,6 +341,8 @@ def speak(text, voice, root=ROOT):
                 try:
                     audio = _speak_with_model(text, direction, clip, root)
                 except RuntimeError as problem:   # the model errored: try the slow way once
+                    if backend.kind(root) == "qwen":
+                        raise
                     log_line(f"Loaded model failed ({problem}); using the slow way for this message.")
                     audio = _speak_with_program(text, direction, clip, root)
             elif backend.state == "loading":
@@ -296,6 +351,8 @@ def speak(text, voice, root=ROOT):
                 missing = missing_files(root)
                 if missing:
                     raise FileNotFoundError("Missing: " + ", ".join(missing))
+                if backend.kind(root) == "qwen":
+                    raise RuntimeError("The Qwen3-TTS server is not running (see qwen_server.log).")
                 audio = _speak_with_program(text, direction, clip, root)
     except Exception as problem:
         log_line(f"FAILED '{voice}': {problem}")
@@ -309,17 +366,23 @@ def speak(text, voice, root=ROOT):
 
 def warm_up(root=ROOT):
     """Speak one short line and throw it away, so the first real message is not the slow one
-    (the first message after loading has to set up the graphics card)."""
+    (the first message after loading has to set up the graphics card). For Qwen3-TTS this also
+    prepares your voice, which is done once and kept."""
     voices = find_voices(root)
     if not voices or backend.state != "ready":
         return
     person = next(iter(voices))
     clip, direction = resolve(person, root)
     started = time.time()
-    try:
-        with _one_at_a_time:
-            backend.tts({"input": direction + "Hello there.",
-                         "speaker_ref_b64": reference_b64(clip, root), "seed": SEED})
-        log_line(f"Warm-up done in {time.time() - started:.1f} s.")
-    except RuntimeError as problem:
-        log_line(f"Warm-up skipped: {problem}")
+    tries = 20 if backend.kind(root) == "qwen" else 1   # tts-server may still be settling
+    for attempt in range(tries):
+        try:
+            with _one_at_a_time:
+                _render("Hello there.", direction, clip, SEED, root)
+            log_line(f"Warm-up done in {time.time() - started:.1f} s.")
+            return
+        except RuntimeError as problem:
+            if attempt == tries - 1:
+                log_line(f"Warm-up skipped: {problem}")
+            else:
+                time.sleep(3)

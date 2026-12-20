@@ -27,7 +27,8 @@ from ui import (ACCENT, AMBER, BG, FIELD, FONT, GREEN, GREEN_BG, LINE, MUTED, PA
 ROOT = paths.APP_DIR
 
 # Short names for the window (the long ones live in backend.py).
-ENGINE_NAMES = {"pocket": "Pocket TTS (light)", "voxcpm2": "VoxCPM2 (best quality)"}
+ENGINE_NAMES = {"pocket": "Pocket TTS (fastest)", "qwen3": "Qwen3-TTS 0.6B (balanced)",
+                "voxcpm2": "VoxCPM2 (best quality)"}
 MODE_NAMES = {"gpu": "Graphics card (fastest)", "mixed": "Mixed (less VRAM)",
               "cpu": "Processor only (slowest)"}
 SAMPLE_KEYS = list(engine.REFERENCE_CHOICES)          # fast, balanced, best
@@ -238,7 +239,8 @@ class App(tk.Tk):
 
         sample_row = tk.Frame(pad, bg=PANEL)
         sample_row.pack(fill="x", pady=(S(14), 0))
-        self.label(sample_row, "Voice sample sent with each message", 9, MUTED).pack(side="left")
+        self.sample_caption = self.label(sample_row, "Voice sample sent with each message", 9, MUTED)
+        self.sample_caption.pack(side="left")
         self.sample_value = self.label(sample_row, "", 9, MUTED)
         self.sample_value.pack(side="right")
         self.slider = ui.StepSlider(pad, len(SAMPLE_KEYS), self.sample_chosen)
@@ -304,10 +306,18 @@ class App(tk.Tk):
         """Make the drop-down boxes match the saved settings."""
         self.which.set(ENGINE_NAMES[backend.current_engine()])
         mode = backend.current_mode() if backend.profile()["mode"] is None else "gpu"
+        qwen = backend.kind() == "qwen"
+        self.where.config(values=[MODE_NAMES[k] for k in (("gpu", "cpu") if qwen else backend.MODES)])
         self.where.set(MODE_NAMES[mode])
         self.where.config(state="readonly" if backend.profile()["mode"] is None else "disabled")
         self.slider.set(SAMPLE_KEYS.index(self.sample_key()))
-        self.sample_value.config(text=f"{engine.REFERENCE_CHOICES[self.sample_key()][0]} s")
+        self.slider.set_enabled(not qwen)
+        if qwen:    # Qwen3-TTS prepares the whole recording once, so there is nothing to shorten
+            self.sample_caption.config(text="Voice sample: not used by Qwen3-TTS (it prepares your voice once)")
+            self.sample_value.config(text="")
+        else:
+            self.sample_caption.config(text="Voice sample sent with each message")
+            self.sample_value.config(text=f"{engine.REFERENCE_CHOICES[self.sample_key()][0]} s")
 
     def load_model(self):
         """(Re)load the voice model in the background. Takes a while."""
@@ -395,9 +405,10 @@ class App(tk.Tk):
             seconds = clip_seconds(main) if main else None
             sent = engine.reference_seconds()
             parts = []
-            if seconds:
-                parts.append(f"Neutral clip {seconds:.0f} s" + (f", {min(sent, seconds):.0f} s used per message"
-                                                                 if seconds > 0 else ""))
+            if seconds and backend.kind() == "qwen":
+                parts.append(f"Neutral clip {seconds:.0f} s, prepared once")
+            elif seconds:
+                parts.append(f"Neutral clip {seconds:.0f} s, {min(sent, seconds):.0f} s used per message")
             others = [e for e in clips if e != "neutral"]
             parts.append("emotions recorded: " + ", ".join(others) if others else "no emotion clips recorded")
             self.subtitle.config(text=" \u00b7 ".join(parts))

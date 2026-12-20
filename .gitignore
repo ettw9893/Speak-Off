@@ -232,3 +232,4 @@ MyVoiceEngine.exe
 llama_server.log
 voice_engine.log
 voices_trash/
+cache/

@@ -184,6 +184,7 @@ class StepSlider(tk.Canvas):
     def __init__(self, parent, steps, command, bg=PANEL):
         super().__init__(parent, height=S(28), bg=bg, highlightthickness=0, bd=0, cursor="hand2")
         self.steps, self.command, self.index, self.w = steps, command, 0, S(300)
+        self.enabled = True
         self.bind("<Configure>", self._resize)
         self.bind("<Button-1>", self._drag)
         self.bind("<B1-Motion>", self._drag)
@@ -196,7 +197,15 @@ class StepSlider(tk.Canvas):
         pad = S(12)
         return pad + (self.w - 2 * pad) * index / max(1, self.steps - 1)
 
+    def set_enabled(self, enabled):
+        if enabled != self.enabled:
+            self.enabled = enabled
+            self.config(cursor="hand2" if enabled else "arrow")
+            self.draw()
+
     def _drag(self, event):
+        if not self.enabled:
+            return
         nearest = min(range(self.steps), key=lambda i: abs(self.x_of(i) - event.x))
         if nearest != self.index:
             self.index = nearest
@@ -210,13 +219,16 @@ class StepSlider(tk.Canvas):
     def draw(self):
         self.delete("all")
         y = S(14)
-        self.create_line(self.x_of(0), y, self.x_of(self.steps - 1), y, fill="#444444", width=S(3), capstyle="round")
-        self.create_line(self.x_of(0), y, self.x_of(self.index), y, fill=ACCENT, width=S(3), capstyle="round")
+        on = self.enabled
+        self.create_line(self.x_of(0), y, self.x_of(self.steps - 1), y, fill="#444444" if on else "#333333",
+                         width=S(3), capstyle="round")
+        self.create_line(self.x_of(0), y, self.x_of(self.index), y, fill=ACCENT if on else "#4a4a4a",
+                         width=S(3), capstyle="round")
         for i in range(self.steps):
             x = self.x_of(i)
             self.create_oval(x - S(2), y - S(2), x + S(2), y + S(2), fill="#666666", outline="")
         x, r = self.x_of(self.index), S(8)
-        self.create_oval(x - r, y - r, x + r, y + r, fill=PANEL, outline=TEXT, width=2)
+        self.create_oval(x - r, y - r, x + r, y + r, fill=PANEL, outline=TEXT if on else "#555555", width=2)
 
 
 class Bar(tk.Canvas):

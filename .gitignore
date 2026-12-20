@@ -226,3 +226,9 @@ __marimo__/
 models/
 voices/
 bin/
+
+MyVoiceEngine.exe
+*.spec
+llama_server.log
+voice_engine.log
+voices_trash/

@@ -11,7 +11,9 @@ import wave            # reads .wav sound files
 import winsound        # plays .wav sound files
 from pathlib import Path
 
-FOLDER = Path(__file__).resolve().parent   # the folder this file is in
+import paths
+
+FOLDER = paths.APP_DIR   # the folder the program is in (next to the .exe when built)
 
 
 def clip_names(lines):
@@ -159,6 +161,15 @@ class Recorder(tk.Tk):
                            winsound.SND_FILENAME | winsound.SND_ASYNC)
 
 
+def main(args=None):
+    """Open the recorder. Used by record.bat and by 'MyVoiceEngine.exe --record'."""
+    args = sys.argv[1:] if args is None else args
+    name = args[0] if args else "recording_script.json"
+    path = FOLDER / name
+    if not path.exists():
+        path = paths.bundled(name)    # the copy packed inside the .exe
+    Recorder(json.loads(path.read_text(encoding="utf-8"))).mainloop()
+
+
 if __name__ == "__main__":
-    script = (FOLDER / (sys.argv[1] if len(sys.argv) > 1 else "recording_script.json")).read_text(encoding="utf-8")
-    Recorder(json.loads(script)).mainloop()
+    main()

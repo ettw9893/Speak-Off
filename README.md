@@ -20,9 +20,45 @@ Izabela Next. This is an early version. It is a separate program, not a fork of 
 
 | Double-click | What it does |
 |---|---|
+| `MyVoiceEngine.exe` | **The main window**, as a real program (make it once with `build_exe.bat`, see below). Same as `start.bat` |
 | `start.bat` | **The main window.** Starts the voice server for Izabela, shows what is ready, lets you try a voice and emotion |
 | `record.bat` | Record the Stella passage. Saved in `voices/<your name>/` (also a button in the main window) |
 | `test_voice.bat` | Make three test clips from your recordings and show how long each takes |
+
+## The window
+
+- **Left:** your voices. **Add voice** opens the recorder. New recordings appear by themselves.
+- **Right:** pick a test passage (or type your own), pick an emotion, press play. The player shows the waveform;
+  press the same button to stop. Playing the same message again does not make it again.
+- **Voice sample** slider: how much of your recording is sent with each message (see Speed below).
+- **Save preset** remembers the emotion and text for that voice.
+- **Use in Izabela** copies the voice's name (for example `Me - happy`) so you can find it in Izabela's voice list.
+- **Trash button** moves a voice's recordings to a `voices_trash` folder. Nothing is erased.
+- **Footer:** the engine, where it runs (graphics card, mixed or processor), graphics memory in use (the whole card, all programs), and whether the model is loaded.
+- Click the address at the top to copy it for Izabela's custom engine setting.
+
+## Making the .exe
+
+1. Double-click `build_exe.bat`. It installs PyInstaller and builds `MyVoiceEngine.exe` (a minute or two).
+2. Leave `MyVoiceEngine.exe` in this folder, next to `bin`, `models` and `voices`. It looks for them next to itself.
+3. Double-click it. Nobody needs Python to run it. The **Record voice** button works from the .exe too.
+
+Windows Defender sometimes complains about a brand new single-file .exe. It is a false alarm; if it blocks it, choose "Run anyway"
+or add the folder as an exclusion. Rebuild after you change any `.py` file.
+
+## Speed (VoxCPM2 on a small graphics card)
+
+- **Voice sample sent with each message** (main window). The model re-reads the recording for every message,
+  so a shorter sample is the biggest speed-up. *Fast* (8 s, the default) cuts at a quiet moment; *Best likeness* sends 30 s.
+- A warm-up line is spoken once after loading, so your first real message is not the slow one.
+- `voice_engine.log` shows how long every message took compared with the length of the speech
+  (for example "2.1x as long as the speech"). Use it to compare settings.
+- The window warns when graphics memory is nearly full after loading. Windows can then quietly spill into system RAM,
+  which is very slow. Choose **Mixed** if you see the warning. In the NVIDIA Control Panel, setting
+  "CUDA - Sysmem Fallback Policy" to "Prefer No Sysmem Fallback" makes this show up as an error instead of a slowdown.
+- Close browsers and other programs that use the graphics card before loading the model on a 4 GB card.
+- Optional: if you have a smaller VoxCPM2 file in `models` (for example a lower quantisation), name it in
+  `voices/settings.json` as `"voxcpm2_model": "thatfile.gguf"`. Smaller is faster but can sound worse.
 
 ## Keeping the voice model loaded
 
@@ -49,6 +85,9 @@ neutral clip is used and the emotion is added as a direction, like `(excited, en
 | File | What it is |
 |---|---|
 | `app.py` | The main window |
+| `ui.py` | The dark-theme buttons, slider and waveform the window uses |
+| `paths.py` | Finds the program's folder (works for the scripts and the .exe) |
+| `build_exe.bat` | Builds `MyVoiceEngine.exe` |
 | `backend.py` | Starts and stops the loaded voice model |
 | `server.py` | The small local server Izabela talks to |
 | `engine.py` | Finds the voices and makes the speech with llama.cpp |
@@ -63,9 +102,8 @@ with the reason. `llama_server.log` holds the voice model's own messages. Neithe
 ## Not done yet
 
 - Checking it against a real Izabela (the engine is untested there)
-- Speed and memory with games: measure with the model kept loaded
+- Speed and memory with games: measure with the model kept loaded (the speed settings above are untested on a real GTX 1650)
 - Training on our recordings
-- Turning it into one `.exe`
 
 Thanks to [voxcpm2-speech-server](https://github.com/sjvrensburg/voxcpm2-speech-server) (MIT),
 whose notes showed how to talk to `llama-server`.

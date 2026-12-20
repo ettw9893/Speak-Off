@@ -14,7 +14,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+import paths
+
+ROOT = paths.APP_DIR
 SERVER_EXE = "llama-server.exe"
 
 # The voice engines we can run. "directions": can the text start with a style like (happy, cheerful)?
@@ -24,31 +26,7 @@ PROFILES = {
                "directions": False, "mode": "cpu"},
     "voxcpm2": {"label": "VoxCPM2 (best quality, heavy)",
                 "model": "voxcpm2-Q6_K.gguf", "mmproj": "mmproj-voxcpm2-F16.gguf",
-                "directions": True, "mode": None,   # None = the person chooses
-                # If the first file is missing, the first of these that exists is used
-                # (Q6 is best; Q4 is smallest, for a 4 GB graphics card).
-                "alternatives": ["voxcpm2-Q8_0.gguf", "voxcpm2-Q5_K_M.gguf",
-                                 "voxcpm2-Q4_K_M.gguf"]},
-    # Your own trained voice. Runs lora_server.py inside env_train (needs the graphics card).
-    "lora": {"label": "My trained voice (VoxCPM2 + your training)",
-             "model": None, "mmproj": None, "directions": True, "mode": "gpu",
-             "server": "lora_server.py", "env": "env_train"},
-    # Qwen3-TTS: copies a voice from a recording (no training). Runs qwen_server.py in env_qwen.
-    "qwen17": {"label": "Qwen3-TTS 1.7B (no training; about 6-8 GB of graphics memory)",
-               "model": None, "mmproj": None, "directions": False, "mode": "gpu",
-               "server": "qwen_server.py", "env": "env_qwen",
-               "hf_id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"},
-    # Qwen3-TTS through qwentts.cpp: a small Q4_K_M file (about 0.9 GB in total). Needs
-    # setup_qwencpp.bat once (it builds tts-server.exe).
-    "qwencpp": {"label": "Qwen3-TTS 0.6B Q4_K_M (tiny, fits 4 GB; needs setup_qwencpp.bat)",
-                "model": "qwen-talker-0.6b-base-Q4_K_M.gguf", "mmproj": None,
-                "codec": "qwen-tokenizer-12hz-F32.gguf",
-                "exe": "bin/qwentts/tts-server.exe", "oai": True,
-                "directions": False, "mode": None},
-    "qwen06": {"label": "Qwen3-TTS 0.6B (no training; lighter, about 4-6 GB)",
-               "model": None, "mmproj": None, "directions": False, "mode": "gpu",
-               "server": "qwen_server.py", "env": "env_qwen",
-               "hf_id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base"},
+                "directions": True, "mode": None},   # None = the person chooses
 }
 PORT = 8114
 URL = f"http://127.0.0.1:{PORT}"
@@ -99,11 +77,13 @@ def current_engine(root=ROOT):
 
 
 def profile(root=ROOT):
-    chosen = PROFILES[current_engine(root)]
-    options = [chosen["model"]] + chosen.get("alternatives", [])
-    for name in options:
-        if name and (Path(root) / "models" / name).exists():
-            return {**chosen, "model": name}
+    """The chosen engine's settings. For VoxCPM2 a different model file can be named in
+    voices/settings.json (\"voxcpm2_model\": \"somefile.gguf\"), if that file exists."""
+    chosen = dict(PROFILES[current_engine(root)])
+    if current_engine(root) == "voxcpm2":
+        other = load_settings(root).get("voxcpm2_model")
+        if other and (Path(root) / "models" / other).exists():
+            chosen["model"] = other
     return chosen
 
 
@@ -128,6 +108,19 @@ def running_alias():
         with urllib.request.urlopen(URL + "/v1/models", timeout=3) as answer:
             return json.loads(answer.read())["data"][0]["id"]
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+def vram():
+    """(used, total) graphics memory in MB for the first NVIDIA card, or None if it can not be read."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        used, total = (int(part) for part in out.splitlines()[0].split(","))
+        return used, total
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
 
 
@@ -165,31 +158,19 @@ def _evict_leftover():
     return False
 
 
-def command(root=ROOT, mode="gpu"):
+def command(root=ROOT, mode="gpu", tuned=True):
     root = Path(root)
-    chosen = profile(root)
-    if chosen.get("exe"):         # qwentts.cpp's tts-server.exe (same order as llama-server)
-        cmd = [str(root / chosen["exe"]),
-               "--model", str(root / "models" / chosen["model"]),
-               "--codec", str(root / "models" / chosen["codec"]),
-               "--alias", alias_for(root, mode), "--lang", "English",
-               "--host", "127.0.0.1", "--port", str(PORT)]
-        if mode == "cpu":
-            cmd += ["--device", "CPU"]
-        return cmd
-    if chosen.get("server"):      # an engine that runs as a Python program in its own environment
-        cmd = [str(root / chosen["env"] / "Scripts" / "python.exe"),
-               str(root / chosen["server"]),
-               "--port", str(PORT), "--alias", alias_for(root, mode), "--root", str(root)]
-        if chosen.get("hf_id"):
-            cmd += ["--model", chosen["hf_id"]]
-        return cmd
     cmd = [str(root / "bin" / SERVER_EXE),
            "--model", str(root / "models" / profile(root)["model"]),
            "--mmproj", str(root / "models" / profile(root)["mmproj"]),
            "--parallel", "1",        # one message at a time: a second slot only wastes memory
            "--ctx-size", "8192",     # plenty for one message, far less memory than the default
            "--host", "127.0.0.1", "--port", str(PORT), "--alias", alias_for(root, mode)]
+    if tuned:
+        # Every message is different, so remembering old prompts in RAM only costs time and memory.
+        # No web page is needed either. If this llama.cpp build does not know a flag,
+        # start() tries again without these (the plain command).
+        cmd += ["--cache-ram", "0", "--no-webui"]
     if mode == "cpu":
         cmd += ["--device", "none", "--n-gpu-layers", "0", "--no-mmproj-offload"]
     elif mode == "mixed":    # main model on the graphics card, the audio part on the processor
@@ -206,7 +187,6 @@ def start(root=ROOT, mode=None):
     global state, error, _process, _started_by_us
     with _control:
         state, error = "loading", ""
-        _registered.clear()
         mode = mode or current_mode(root)
         if _healthy():                      # something is already running on our port
             if running_alias() == alias_for(root, mode):
@@ -218,37 +198,42 @@ def start(root=ROOT, mode=None):
                 error = (f"Another program is already using port {PORT}, "
                          "so the voice model could not start.")
                 return False
-        cmd = command(root, mode)
-        if profile(root).get("server"):
-            needed_files = (cmd[0], cmd[1])        # python, the server program
-        else:
-            needed_files = (cmd[0], cmd[2], cmd[4])   # program, model, mmproj
-        for needed in needed_files:
-            if not Path(needed).exists():
-                state, error = "failed", f"Missing {Path(needed).name}"
+        for tuned in (True, False):
+            cmd = command(root, mode, tuned)
+            for needed in (cmd[0], cmd[2], cmd[4]):   # program, model, mmproj
+                if not Path(needed).exists():
+                    state, error = "failed", f"Missing {Path(needed).name}"
+                    return False
+            try:
+                log_file = open(Path(root) / "llama_server.log", "wb")
+                _process = subprocess.Popen(
+                    cmd, stdout=log_file, stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0))
+                _started_by_us = True
+            except OSError as problem:
+                state, error = "failed", str(problem)
                 return False
-        try:
-            log_file = open(Path(root) / "llama_server.log", "wb")
-            _process = subprocess.Popen(
-                cmd, stdout=log_file, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            _started_by_us = True
-        except OSError as problem:
-            state, error = "failed", str(problem)
-            return False
-        # The first start of Qwen can download several GB, so allow much longer.
-        end = time.time() + (1200 if profile(root).get("server") else READY_TIMEOUT)
-        while time.time() < end:
-            if _process.poll() is not None:
+            end = time.time() + READY_TIMEOUT
+            stopped_early = False
+            while time.time() < end:
+                if _process.poll() is not None:
+                    stopped_early = True
+                    break
+                if _healthy():
+                    state = "ready"
+                    return True
+                time.sleep(0.5)
+            if stopped_early:
+                if tuned:
+                    on_log("The voice model stopped with the tuned settings; trying the plain ones.")
+                    continue
                 state = "failed"
                 error = "The voice model stopped while loading (see llama_server.log)."
                 return False
-            if _healthy():
-                state = "ready"
-                return True
-            time.sleep(0.5)
-        state, error = "failed", "The voice model took too long to load."
-        _stop_process()
+            state, error = "failed", "The voice model took too long to load."
+            _stop_process()
+            return False
         return False
 
 
@@ -270,57 +255,6 @@ def stop():
         if _started_by_us:
             _stop_process()
         state = "off"
-
-
-_registered = set()    # voices already sent to the Qwen server since it started
-
-
-def synthesize(body, root=ROOT, timeout=300):
-    """Send one message to whichever engine is running. Returns .wav bytes."""
-    if not profile(root).get("oai"):
-        return tts(body, timeout)
-    return _oai_speech(body, timeout)
-
-
-def _post(path, payload, timeout):
-    request = urllib.request.Request(URL + path, json.dumps(payload).encode("utf-8"),
-                                     {"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as answer:
-        return answer.read()
-
-
-def _oai_speech(body, timeout):
-    """qwentts.cpp: register the recording as a named voice once, then ask for speech."""
-    global state, error
-    import hashlib
-    reference = body.get("speaker_ref_b64") or ""
-    ref_text = body.get("ref_text", "")
-    if not reference:
-        raise RuntimeError("Qwen needs a recording of the voice to copy.")
-    key = hashlib.sha1((reference + ref_text).encode("utf-8")).hexdigest()[:10]
-    name = f"{body.get('person') or 'voice'}-{key}"
-    try:
-        for attempt in (1, 2):
-            if name not in _registered:
-                _post("/v1/audio/voices",
-                      {"name": name, "ref_text": ref_text, "wav_b64": reference}, 120)
-                _registered.add(name)
-            try:
-                return _post("/v1/audio/speech",
-                             {"input": body["input"], "voice": name, "language": "English",
-                              "response_format": "wav", "seed": body.get("seed") or 1}, timeout)
-            except urllib.error.HTTPError as problem:
-                if problem.code == 404 and attempt == 1:     # server forgot the voice
-                    _registered.discard(name)
-                    continue
-                raise
-    except urllib.error.HTTPError as problem:
-        detail = problem.read()[:300].decode("utf-8", "replace")
-        raise RuntimeError(f"The voice model refused the message ({problem.code}). {detail}")
-    except (urllib.error.URLError, OSError):
-        if not _healthy():
-            state, error = "failed", "The voice model stopped."
-        raise RuntimeError("Could not reach the voice model.")
 
 
 def tts(body, timeout=300):

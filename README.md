@@ -20,9 +20,68 @@ Izabela Next. This is an early version. It is a separate program, not a fork of 
 
 | Double-click | What it does |
 |---|---|
+| `MyVoiceEngine.exe` | **The main window**, as a real program (make it once with `build_exe.bat`, see below). Same as `start.bat` |
 | `start.bat` | **The main window.** Starts the voice server for Izabela, shows what is ready, lets you try a voice and emotion |
 | `record.bat` | Record the Stella passage. Saved in `voices/<your name>/` (also a button in the main window) |
 | `test_voice.bat` | Make three test clips from your recordings and show how long each takes |
+
+## The window
+
+- **Left:** your voices. **Add voice** opens the recorder. New recordings appear by themselves.
+- **Right:** pick a test passage (or type your own), pick an emotion, press play. The player shows the waveform;
+  press the same button to stop. Playing the same message again does not make it again.
+- **Voice sample** slider: how much of your recording is sent with each message (see Speed below).
+- **Save preset** remembers the emotion and text for that voice.
+- **Use in Izabela** copies the voice's name (for example `Me - happy`) so you can find it in Izabela's voice list.
+- **Trash button** moves a voice's recordings to a `voices_trash` folder. Nothing is erased.
+- **Footer:** the engine, where it runs (graphics card, mixed or processor), graphics memory in use (the whole card, all programs), and whether the model is loaded.
+- Click the address at the top to copy it for Izabela's custom engine setting.
+
+## Qwen3-TTS (the middle engine)
+
+Three engines are in the footer: **Pocket TTS** (fastest), **Qwen3-TTS 0.6B** (in between) and **VoxCPM2** (best quality, heaviest).
+Qwen3-TTS does not run on llama.cpp. Its files are made for a different program, [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)
+(MIT licence), so it has its own setup:
+
+1. Get `tts-server.exe` and `qwen-codec.exe`. The project page did not show a ready-made Windows download when I looked
+   (check its Releases tab). Otherwise build it with its `buildcuda.cmd` (needs CMake, Visual Studio Build Tools and the CUDA Toolkit).
+2. Put both `.exe` files and every `.dll` from that build in `bin\qwen`. Keep them apart from the llama.cpp files in `bin`:
+   the two programs ship different versions of the same DLLs.
+3. From https://huggingface.co/CC-TM/Qwen3-TTS-GGUF put these in `models` (the names must start like this):
+   - `qwen-talker-0.6b-base-....gguf` (for example `Q4_K_M` or `Q8_0`)
+   - `qwen-tokenizer-12hz-....gguf` (for example `Q8_0` or `F32`)
+   If you have several, `Q8_0` is used first, then `Q4_K_M`, `BF16`, `F32`. To force one, name it in `voices/settings.json`
+   as `"qwen_talker"` / `"qwen_codec"`.
+4. Pick **Qwen3-TTS 0.6B** in the footer. The first time, your recording is turned into voice files once
+   (kept in `cache`), so the first message is slower. After that, messages do not re-read the recording.
+
+Good to know: it needs the transcript `.txt` next to each recording (the recorder makes it). The *Voice sample* slider does nothing
+for Qwen3-TTS. Emotions work only from clips you recorded (it cannot be told "(happy)" in the text). The language is English;
+change it with `"qwen_language"` in `voices/settings.json`. It can run on the graphics card or the processor, not Mixed.
+Its messages go to `qwen_server.log`. Windows may ask once about the firewall.
+
+## Making the .exe
+
+1. Double-click `build_exe.bat`. It installs PyInstaller and builds `MyVoiceEngine.exe` (a minute or two).
+2. Leave `MyVoiceEngine.exe` in this folder, next to `bin`, `models` and `voices`. It looks for them next to itself.
+3. Double-click it. Nobody needs Python to run it. The **Record voice** button works from the .exe too.
+
+Windows Defender sometimes complains about a brand new single-file .exe. It is a false alarm; if it blocks it, choose "Run anyway"
+or add the folder as an exclusion. Rebuild after you change any `.py` file.
+
+## Speed (VoxCPM2 on a small graphics card)
+
+- **Voice sample sent with each message** (main window). The model re-reads the recording for every message,
+  so a shorter sample is the biggest speed-up. *Fast* (8 s, the default) cuts at a quiet moment; *Best likeness* sends 30 s.
+- A warm-up line is spoken once after loading, so your first real message is not the slow one.
+- `voice_engine.log` shows how long every message took compared with the length of the speech
+  (for example "2.1x as long as the speech"). Use it to compare settings.
+- The window warns when graphics memory is nearly full after loading. Windows can then quietly spill into system RAM,
+  which is very slow. Choose **Mixed** if you see the warning. In the NVIDIA Control Panel, setting
+  "CUDA - Sysmem Fallback Policy" to "Prefer No Sysmem Fallback" makes this show up as an error instead of a slowdown.
+- Close browsers and other programs that use the graphics card before loading the model on a 4 GB card.
+- Optional: if you have a smaller VoxCPM2 file in `models` (for example a lower quantisation), name it in
+  `voices/settings.json` as `"voxcpm2_model": "thatfile.gguf"`. Smaller is faster but can sound worse.
 
 ## Keeping the voice model loaded
 
@@ -49,6 +108,9 @@ neutral clip is used and the emotion is added as a direction, like `(excited, en
 | File | What it is |
 |---|---|
 | `app.py` | The main window |
+| `ui.py` | The dark-theme buttons, slider and waveform the window uses |
+| `paths.py` | Finds the program's folder (works for the scripts and the .exe) |
+| `build_exe.bat` | Builds `MyVoiceEngine.exe` |
 | `backend.py` | Starts and stops the loaded voice model |
 | `server.py` | The small local server Izabela talks to |
 | `engine.py` | Finds the voices and makes the speech with llama.cpp |
@@ -63,9 +125,8 @@ with the reason. `llama_server.log` holds the voice model's own messages. Neithe
 ## Not done yet
 
 - Checking it against a real Izabela (the engine is untested there)
-- Speed and memory with games: measure with the model kept loaded
+- Speed and memory with games: measure with the model kept loaded (the speed settings above are untested on a real GTX 1650)
 - Training on our recordings
-- Turning it into one `.exe`
 
 Thanks to [voxcpm2-speech-server](https://github.com/sjvrensburg/voxcpm2-speech-server) (MIT),
 whose notes showed how to talk to `llama-server`.

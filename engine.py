@@ -3,9 +3,10 @@
 Needs only standard Python. It runs the same llama-tts.exe command that
 test_voice.bat uses.
 """
+import array
 import base64
 import io
-import json
+import sys
 import struct
 import subprocess
 import tempfile
@@ -15,8 +16,9 @@ import wave
 from pathlib import Path
 
 import backend
+import paths
 
-ROOT = Path(__file__).resolve().parent
+ROOT = paths.APP_DIR
 TTS_EXE = "llama-tts.exe"
 TIMEOUT = 180   # seconds to wait for one message before giving up
 
@@ -34,6 +36,14 @@ SEED = 1                    # same seed = same take for the same text
 RETRIES = 3                 # re-render a runaway take up to this many times
 SEC_PER_WORD = (0.12, 0.8)  # a take outside this is a runaway or a cut-off
 MAX_REFERENCE_S = 30        # the model only uses the first 30 seconds of a recording
+
+# How much of a recording is sent with every message. A shorter sample means less
+# audio to encode and read each time, so every message is faster.
+REFERENCE_CHOICES = {"fast": (8, "Fast (8 s of the recording)"),
+                     "balanced": (15, "Balanced (15 s)"),
+                     "best": (30, "Best likeness (30 s, slowest)")}
+DEFAULT_REFERENCE = "fast"
+_reference_cache = {}       # (clip, time saved, seconds) -> base64 text, so it is only prepared once
 
 _one_at_a_time = threading.Lock()   # the graphics card does one message at a time
 LOG_FILE = ROOT / "voice_engine.log"
@@ -58,75 +68,6 @@ def emotion_of(clip_name):
     head, _, tail = clip_name.rpartition("_")
     name = head if head and tail.isdigit() else clip_name
     return "neutral" if name.lower() in NEUTRAL_NAMES else name
-
-
-def is_lora(root=ROOT):
-    """Is the 'My trained voice' engine selected?"""
-    return backend.current_engine(root) == "lora"
-
-
-def split_voice(voice):
-    """'Me - happy' -> ('Me', 'happy'),  'Me' -> ('Me', 'neutral')"""
-    person, sep, emotion = voice.rpartition(" - ")
-    if not sep:
-        person, emotion = voice, "neutral"
-    return person.strip(), emotion.strip().lower()
-
-
-def uses_python_server(root=ROOT):
-    """Is the selected engine one of our own Python programs (trained voice, Qwen)?"""
-    chosen = backend.profile(root)
-    return bool(chosen.get("server") or chosen.get("oai"))
-
-
-def trained_people(root=ROOT):
-    """People who have a trained voice in lora_ckpt (made by train.bat)."""
-    folder = Path(root) / "lora_ckpt"
-    if not folder.is_dir():
-        return []
-    return sorted(d.name for d in folder.iterdir()
-                  if d.is_dir() and any(d.glob("step_*/lora_weights.*")))
-
-
-def training_clip(person, root=ROOT):
-    """(path, text) of a clean clip of about 8 seconds from the person's training files."""
-    manifest = Path(root) / "voices" / person / "train" / "train.jsonl"
-    best = None
-    try:
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            path = manifest.parent / row["audio"]
-            gap = abs(float(row.get("duration", 8)) - 8)
-            if path.exists() and (best is None or gap < best[0]):
-                best = (gap, path, row.get("text", ""))
-    except (OSError, ValueError, KeyError):
-        return None
-    return (best[1], best[2]) if best else None
-
-
-def lora_reference(person, root=ROOT):
-    """The clip used as a voice hint for the trained voice."""
-    found = training_clip(person, root)
-    return found[0] if found else None
-
-
-def text_of_clip(clip):
-    """What is said in a clip: the .txt next to it, or the line in train.jsonl."""
-    clip = Path(clip)
-    note = clip.with_suffix(".txt")
-    if note.exists():
-        return note.read_text(encoding="utf-8").strip()
-    manifest = clip.parent.parent / "train.jsonl"
-    try:
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line) if line.strip() else {}
-            if Path(row.get("audio", "")).name == clip.name:
-                return row.get("text", "").strip()
-    except (OSError, ValueError):
-        pass
-    return ''
 
 
 def find_voices(root=ROOT):
@@ -170,15 +111,8 @@ def voice_id(person, emotion):
 def voice_list(root=ROOT):
     """The list Izabela shows: 'Me', 'Me - happy', 'Me - sad' ..."""
     result = []
-    lora = is_lora(root)
-    trained = trained_people(root) if lora else []
     for person, clips in find_voices(root).items():
-        if lora and person not in trained:
-            continue
-        if lora:    # a trained voice can be asked for each emotion as a direction
-            names = [person] + [f"{person} - {e}" for e in DIRECTIONS if e != "neutral"]
-        else:
-            names = [person] + [f"{person} - {e}" for e in clips if e != "neutral"]
+        names = [person] + [f"{person} - {e}" for e in clips if e != "neutral"]
         result += [{"id": n, "name": n, "category": "My Voice", "languageCode": "en-US"}
                    for n in names]
     return result
@@ -186,24 +120,13 @@ def voice_list(root=ROOT):
 
 def resolve(voice, root=ROOT):
     """Turn 'Me - happy' into (recording to copy, direction to add to the text)."""
-    person, emotion = split_voice(voice)
-    if is_lora(root):
-        if person not in trained_people(root):
-            raise ValueError(f"No trained voice for '{person}'. Run train.bat first.")
-        clip = lora_reference(person, root)
-        if clip is None:
-            clips = find_voices(root).get(person) or {}
-            clip = clips.get("neutral") or next(iter(clips.values()), None)
-        if clip is None:
-            raise ValueError(f"No recordings found for '{person}'.")
-        return clip, DIRECTIONS.get(emotion, "")
+    person, sep, emotion = voice.rpartition(" - ")
+    if not sep:
+        person, emotion = voice, "neutral"
+    person, emotion = person.strip(), emotion.strip().lower()
     clips = find_voices(root).get(person)
     if not clips:
         raise ValueError(f"No recordings found for '{voice}'.")
-    if uses_python_server(root) and emotion == "neutral":
-        found = training_clip(person, root)     # a short natural clip works best for Qwen
-        if found:
-            return found[0], ""
     if emotion in clips:
         return clips[emotion], ""
     base = clips.get("neutral") or next(iter(clips.values()))
@@ -216,53 +139,125 @@ def missing_files(root=ROOT):
     """Names of things that still need to be put in place (empty list = ready)."""
     root = Path(root)
     missing = []
-    if backend.profile(root).get("oai"):
-        chosen = backend.profile(root)
-        if not (root / chosen["exe"]).exists():
-            missing.append(chosen["exe"] + " (run setup_qwencpp.bat)")
-        for name in (chosen["model"], chosen["codec"]):
+    if backend.kind(root) == "qwen":
+        for exe in (backend.QWEN_EXE, backend.QWEN_CODEC_EXE):
+            if not backend.qwen_exe(exe, root).exists():
+                missing.append("bin/qwen/" + exe)
+        talker, codec = backend.qwen_files(root)
+        if not talker:
+            missing.append("models/qwen-talker-0.6b-base-....gguf")
+        if not codec:
+            missing.append("models/qwen-tokenizer-12hz-....gguf")
+    else:
+        if not any((root / "bin" / exe).exists() for exe in (backend.SERVER_EXE, TTS_EXE)):
+            missing.append("bin/" + backend.SERVER_EXE)
+        for name in (backend.profile(root)["model"], backend.profile(root)["mmproj"]):
             if not (root / "models" / name).exists():
-                missing.append("models/" + name + " (run setup_qwencpp.bat)")
-        if not find_voices(root):
-            missing.append("a recording (run record.bat)")
-        return missing
-    if uses_python_server(root):
-        chosen = backend.profile(root)
-        if not (root / chosen["env"] / "Scripts" / "python.exe").exists():
-            missing.append(chosen["env"] + (" (run setup_train.bat)" if is_lora(root)
-                                            else " (run setup_qwen.bat)"))
-        if not (root / chosen["server"]).exists():
-            missing.append(chosen["server"])
-        if is_lora(root):
-            if not (root / "models" / "VoxCPM2_hf" / "config.json").exists():
-                missing.append("models/VoxCPM2_hf (run setup_train.bat)")
-            if not trained_people(root):
-                missing.append("a trained voice (run train.bat)")
-        elif not find_voices(root):
-            missing.append("a recording (run record.bat)")
-        return missing
-    if not any((root / "bin" / exe).exists() for exe in (backend.SERVER_EXE, TTS_EXE)):
-        missing.append("bin/" + backend.SERVER_EXE)
-    for name in (backend.profile(root)["model"], backend.profile(root)["mmproj"]):
-        if not (root / "models" / name).exists():
-            missing.append("models/" + name)
+                missing.append("models/" + name)
     if not find_voices(root):
         missing.append("a recording (run record.bat)")
     return missing
 
 
-def reference_bytes(clip):
-    """The recording as .wav bytes, cut to the first 30 seconds."""
+def reference_seconds(root=ROOT):
+    key = backend.load_settings(root).get("reference", DEFAULT_REFERENCE)
+    return REFERENCE_CHOICES.get(key, REFERENCE_CHOICES[DEFAULT_REFERENCE])[0]
+
+
+def quiet_cut(samples, channels, rate, limit_s):
+    """Frame number to cut at: the quietest 30 ms in the last 1.5 s before the limit,
+    so the sample does not stop in the middle of a word."""
+    limit = int(limit_s * rate)
+    window = max(1, int(0.03 * rate))
+    first = max(window, limit - int(1.5 * rate))
+    best, best_energy = limit, None
+    for pos in range(first, limit - window + 1, max(1, window // 2)):
+        energy = sum(abs(samples[(pos + i) * channels]) for i in range(0, window, 4))
+        if best_energy is None or energy < best_energy:
+            best, best_energy = pos + window // 2, energy
+    return best
+
+
+def reference_bytes(clip, seconds=None):
+    """The recording as .wav bytes, cut to `seconds` (at a quiet moment if it can be found)."""
+    seconds = seconds or MAX_REFERENCE_S
     try:
         with wave.open(str(clip), "rb") as source:
-            frames = source.readframes(min(source.getnframes(),
-                                           MAX_REFERENCE_S * source.getframerate()))
+            rate, channels, width = source.getframerate(), source.getnchannels(), source.getsampwidth()
+            total = source.getnframes()
+            if total <= seconds * rate:
+                return Path(clip).read_bytes()          # already short enough
+            wanted = int(seconds * rate)
+            if width == 2:
+                everything = array.array("h", source.readframes(total))
+                if sys.byteorder == "big":
+                    everything.byteswap()
+                wanted = quiet_cut(everything, channels, rate, seconds)
+                frames = everything[:wanted * channels]
+                if sys.byteorder == "big":
+                    frames.byteswap()
+                frames = frames.tobytes()
+            else:
+                frames = source.readframes(wanted)
             out = io.BytesIO()
             with wave.open(out, "wb") as target:
                 target.setparams(source.getparams())
                 target.writeframes(frames)
             return out.getvalue()
     except (wave.Error, EOFError):
+        return Path(clip).read_bytes()
+
+
+def reference_b64(clip, root=ROOT):
+    """The prepared sample as base64 text. Prepared once, then remembered."""
+    seconds = reference_seconds(root)
+    try:
+        key = (str(clip), Path(clip).stat().st_mtime_ns, seconds)
+    except OSError:
+        key = None
+    if key in _reference_cache:
+        return _reference_cache[key]
+    text = base64.b64encode(reference_bytes(clip, seconds)).decode()
+    if key:
+        if len(_reference_cache) > 64:
+            _reference_cache.clear()
+        _reference_cache[key] = text
+    return text
+
+
+def to_24k_mono_wav(clip):
+    """The recording as 24 kHz, mono, 16-bit .wav bytes (what Qwen3-TTS works with).
+    Anything this can not convert is passed on unchanged."""
+    try:
+        with wave.open(str(clip), "rb") as source:
+            rate, channels, width = source.getframerate(), source.getnchannels(), source.getsampwidth()
+            raw = source.readframes(source.getnframes())
+        if width != 2 or rate <= 0:
+            return Path(clip).read_bytes()
+        samples = array.array("h", raw[:len(raw) // 2 * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        if channels > 1:
+            samples = array.array("h", [sum(samples[i:i + channels]) // channels
+                                        for i in range(0, len(samples) - channels + 1, channels)])
+        if rate != 24000:
+            ratio = rate / 24000
+            squeezed = array.array("h")
+            for i in range(int(len(samples) / ratio)):
+                first = int(i * ratio)
+                chunk = samples[first:max(first + 1, int((i + 1) * ratio))]
+                squeezed.append(sum(chunk) // len(chunk))
+            samples = squeezed
+        if sys.byteorder == "big":
+            samples.byteswap()
+        out = io.BytesIO()
+        with wave.open(out, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(24000)
+            target.writeframes(samples.tobytes())
+        return out.getvalue()
+    except (wave.Error, EOFError, OSError):
         return Path(clip).read_bytes()
 
 
@@ -282,17 +277,22 @@ def seconds_in(audio):
         return None
 
 
-def _speak_with_model(text, direction, clip, extra=None, root=ROOT):
+def _render(text, direction, clip, seed, root=ROOT):
+    """One take from whichever engine is loaded."""
+    if backend.kind(root) == "qwen":
+        voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
+        return backend.qwen_speech(voice, direction + text, seed, root)
+    return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
+                        "seed": seed})
+
+
+def _speak_with_model(text, direction, clip, root=ROOT):
     """Use the model that is already loaded. Re-render a runaway take."""
-    reference = base64.b64encode(reference_bytes(clip)).decode()
     words = len(text.split())
     best = None
     for attempt in range(RETRIES + 1):
         seed = SEED + attempt
-        body = {"input": direction + text, "speaker_ref_b64": reference, "seed": seed}
-        if extra:
-            body.update(extra)
-        audio = backend.synthesize(body, root)
+        audio = _render(text, direction, clip, seed, root)
         length = seconds_in(audio)
         if words < 3 or length is None:
             return audio                      # too short to judge
@@ -334,36 +334,55 @@ def speak(text, voice, root=ROOT):
         raise ValueError("There is no text to speak.")
     root = Path(root)
     clip, direction = resolve(voice, root)
-    extra = None
-    if is_lora(root):
-        extra = {"person": split_voice(voice)[0],
-                 "use_reference": bool(backend.load_settings(root).get("lora_reference", True))}
-    elif uses_python_server(root):      # Qwen: needs the reference clip AND what it says
-        extra = {"person": split_voice(voice)[0], "use_reference": True,
-                 "ref_text": text_of_clip(clip)}
     started = time.time()
     try:
         with _one_at_a_time:
             if backend.state == "ready":
                 try:
-                    audio = _speak_with_model(text, direction, clip, extra, root)
+                    audio = _speak_with_model(text, direction, clip, root)
                 except RuntimeError as problem:   # the model errored: try the slow way once
-                    if extra:                     # (these engines have no slow way)
+                    if backend.kind(root) == "qwen":
                         raise
                     log_line(f"Loaded model failed ({problem}); using the slow way for this message.")
                     audio = _speak_with_program(text, direction, clip, root)
             elif backend.state == "loading":
                 raise RuntimeError("The voice model is still loading. Try again in a minute.")
-            elif extra:
-                raise RuntimeError("The voice is not loaded. Open My Voice Engine "
-                                   "and wait for \"Loaded\".")
             else:   # not running: fall back to the slow way
                 missing = missing_files(root)
                 if missing:
                     raise FileNotFoundError("Missing: " + ", ".join(missing))
+                if backend.kind(root) == "qwen":
+                    raise RuntimeError("The Qwen3-TTS server is not running (see qwen_server.log).")
                 audio = _speak_with_program(text, direction, clip, root)
     except Exception as problem:
         log_line(f"FAILED '{voice}': {problem}")
         raise
-    log_line(f"Spoke '{voice}' ({len(text.split())} words) in {time.time() - started:.1f} s.")
+    took = time.time() - started
+    length = seconds_in(audio)
+    speed = f", {took / length:.1f}x as long as the speech" if length else ""
+    log_line(f"Spoke '{voice}' ({len(text.split())} words) in {took:.1f} s{speed}.")
     return audio
+
+
+def warm_up(root=ROOT):
+    """Speak one short line and throw it away, so the first real message is not the slow one
+    (the first message after loading has to set up the graphics card). For Qwen3-TTS this also
+    prepares your voice, which is done once and kept."""
+    voices = find_voices(root)
+    if not voices or backend.state != "ready":
+        return
+    person = next(iter(voices))
+    clip, direction = resolve(person, root)
+    started = time.time()
+    tries = 20 if backend.kind(root) == "qwen" else 1   # tts-server may still be settling
+    for attempt in range(tries):
+        try:
+            with _one_at_a_time:
+                _render("Hello there.", direction, clip, SEED, root)
+            log_line(f"Warm-up done in {time.time() - started:.1f} s.")
+            return
+        except RuntimeError as problem:
+            if attempt == tries - 1:
+                log_line(f"Warm-up skipped: {problem}")
+            else:
+                time.sleep(3)

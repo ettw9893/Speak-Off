@@ -277,9 +277,61 @@ def seconds_in(audio):
         return None
 
 
+QWEN_REF_SECONDS = (4, 12)      # a good Qwen3-TTS sample: one or two clean sentences
+QWEN_REF_WORDS_PER_SEC = (1.5, 4.5)   # a normal reading pace; far outside it, the text does not match the audio
+_logged_refs = set()
+
+
+def wav_seconds(path):
+    try:
+        with wave.open(str(path), "rb") as file:
+            return file.getnframes() / file.getframerate()
+    except (wave.Error, EOFError, OSError, ZeroDivisionError):
+        return None
+
+
+def qwen_clip(clip, root=ROOT):
+    """Qwen3-TTS copes badly with a long sample or one whose transcript does not match the audio:
+    it never stops talking. So use a short recording (about 8 s) whose transcript fits its length.
+    A file can be forced in voices/settings.json: "qwen_clip": "name.wav" (in the person's folder)."""
+    folder = Path(clip).parent
+    forced = backend.load_settings(root).get("qwen_clip")
+    best = None
+    if forced and (folder / forced).exists() and (folder / forced).with_suffix(".txt").exists():
+        best = folder / forced
+    else:
+        for wav in sorted(folder.glob("*.wav")):
+            try:
+                words = len(wav.with_suffix(".txt").read_text(encoding="utf-8").split())
+            except OSError:
+                continue
+            seconds = wav_seconds(wav)
+            if not seconds or not words:
+                continue
+            if not (QWEN_REF_SECONDS[0] <= seconds <= QWEN_REF_SECONDS[1]):
+                continue
+            if not (QWEN_REF_WORDS_PER_SEC[0] <= words / seconds <= QWEN_REF_WORDS_PER_SEC[1]):
+                continue
+            if best is None or abs(seconds - 8) < best[0]:
+                best = (abs(seconds - 8), wav)
+        best = best[1] if best else None
+    chosen = best or Path(clip)
+    if chosen not in _logged_refs:
+        _logged_refs.add(chosen)
+        try:
+            words = len(chosen.with_suffix(".txt").read_text(encoding="utf-8").split())
+        except OSError:
+            words = 0
+        seconds = wav_seconds(chosen) or 0
+        note = "" if best else "  (no short clip with a matching transcript was found!)"
+        log_line(f"Qwen3-TTS sample: {chosen.name}, {seconds:.1f} s, {words} words{note}")
+    return chosen
+
+
 def _render(text, direction, clip, seed, root=ROOT):
     """One take from whichever engine is loaded."""
     if backend.kind(root) == "qwen":
+        clip = qwen_clip(clip, root)
         voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
         return backend.qwen_speech(voice, direction + text, seed, root)
     return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
@@ -290,7 +342,9 @@ def _speak_with_model(text, direction, clip, root=ROOT):
     """Use the model that is already loaded. Re-render a runaway take."""
     words = len(text.split())
     best = None
-    for attempt in range(RETRIES + 1):
+    qwen = backend.kind(root) == "qwen"
+    # Qwen3-TTS: a take that never stops costs about a minute; the same sample will do it again.
+    for attempt in range(1 if qwen else RETRIES + 1):
         seed = SEED + attempt
         audio = _render(text, direction, clip, seed, root)
         length = seconds_in(audio)
@@ -299,6 +353,9 @@ def _speak_with_model(text, direction, clip, root=ROOT):
         rate = length / words
         if SEC_PER_WORD[0] <= rate <= SEC_PER_WORD[1]:
             return audio
+        if qwen:
+            log_line(f"Odd take ({rate:.2f} s per word); Qwen3-TTS did not stop. Not trying again.")
+            raise RuntimeError("Qwen3-TTS did not stop speaking. Try a shorter, clearer sample recording.")
         log_line(f"Odd take ({rate:.2f} s per word) with seed {seed}; trying again.")
         off = abs(rate - 0.33)
         if best is None or off < best[0]:

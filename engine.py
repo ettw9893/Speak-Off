@@ -328,11 +328,72 @@ def qwen_clip(clip, root=ROOT):
     return chosen
 
 
+POLISH = dict(keep_start=0.08, keep_end=0.12, pad_end=0.35)   # seconds
+
+
+def polish_wav(audio, root=ROOT):
+    """Qwen3-TTS output: cut long silence at the start (it makes playback feel late), and end with
+    a short silence, so a player does not clip the last word. Anything unexpected is returned as it was."""
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as source:
+            rate, channels, width = source.getframerate(), source.getnchannels(), source.getsampwidth()
+            raw = source.readframes(source.getnframes())
+    except (wave.Error, EOFError):
+        return audio
+    if width != 2 or channels != 1 or rate <= 0:
+        return audio
+    samples = array.array("h", raw[:len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return audio
+    limit = max(150, max(max(samples), -min(samples)) // 40)    # about 32 dB under the loudest point
+    first = next((i for i, v in enumerate(samples) if abs(v) > limit), None)
+    if first is None:
+        return audio
+    last = len(samples) - 1 - next(i for i, v in enumerate(reversed(samples)) if abs(v) > limit)
+    start = max(0, first - int(POLISH["keep_start"] * rate))
+    end = min(len(samples), last + int(POLISH["keep_end"] * rate))
+    body = samples[start:end]
+    body.extend(array.array("h", [0]) * int(POLISH["pad_end"] * rate))
+    log_line(f"Polished the take: cut {start / rate:.2f} s of silence at the start and "
+             f"{(len(samples) - end) / rate:.2f} s at the end; it is {len(body) / rate:.2f} s long now.")
+    wanted = backend.load_settings(root).get("qwen_output_rate", 48000)
+    if wanted == 2 * rate:      # 24 kHz -> 48 kHz (a rate every sound device and player uses natively)
+        doubled = array.array("h", [0]) * (2 * len(body))
+        for i, value in enumerate(body):
+            following = body[i + 1] if i + 1 < len(body) else value
+            doubled[2 * i] = value
+            doubled[2 * i + 1] = (value + following) // 2
+        body, rate = doubled, wanted
+        log_line("The take was converted to 48 kHz.")
+    if sys.byteorder == "big":
+        body.byteswap()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(rate)
+        target.writeframes(body.tobytes())
+    return out.getvalue()
+
+
+def save_last(raw, polished, root=ROOT):
+    """Keep the last Qwen3-TTS take as files, to listen to when something sounds wrong."""
+    try:
+        Path(root, "last_speech_raw.wav").write_bytes(raw)
+        Path(root, "last_speech.wav").write_bytes(polished)
+    except OSError:
+        pass
+
+
 def _render(text, direction, clip, seed, root=ROOT):
     """One take from whichever engine is loaded."""
     if backend.kind(root) == "qwen":
         clip = qwen_clip(clip, root)
         voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
+        if text.rstrip()[-1:] not in (".", "!", "?", "\u2026", ",", ";", ":"):
+            text = text.rstrip() + "."      # a sentence without an ending is more likely to be cut off
         return backend.qwen_speech(voice, direction + text, seed, root)
     return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
                         "seed": seed})
@@ -414,6 +475,10 @@ def speak(text, voice, root=ROOT):
     except Exception as problem:
         log_line(f"FAILED '{voice}': {problem}")
         raise
+    if backend.kind(root) == "qwen":
+        raw = audio
+        audio = polish_wav(raw, root)
+        save_last(raw, audio, root)
     took = time.time() - started
     length = seconds_in(audio)
     speed = f", {took / length:.1f}x as long as the speech" if length else ""

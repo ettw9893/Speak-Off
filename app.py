@@ -12,7 +12,6 @@ import sys
 import threading
 import time
 import tkinter as tk
-from pathlib import Path
 from tkinter import messagebox, ttk
 
 import backend

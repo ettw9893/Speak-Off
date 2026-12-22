@@ -1,7 +1,7 @@
 """Voice engine: finds the recorded voices and turns text into speech.
 
-Needs only standard Python. It runs the same llama-tts.exe command that
-test_voice.bat uses.
+Needs only standard Python. If the loaded voice model is not available, it falls back
+to running llama-tts.exe once per message (slow).
 """
 import array
 import base64
@@ -23,7 +23,7 @@ TTS_EXE = "llama-tts.exe"
 TIMEOUT = 180   # seconds to wait for one message before giving up
 
 # Used when an emotion has no recording: the neutral recording is used
-# and the emotion is spoken as a direction (test 3 in test_voice.bat).
+# and the emotion is spoken as a direction (VoxCPM2 only).
 DIRECTIONS = {
     "neutral": "",
     "happy": "(happy, cheerful)",

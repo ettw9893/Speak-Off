@@ -9,7 +9,6 @@ import sys             # lets a .bat file name a different script
 import tkinter as tk   # draws the window
 import wave            # reads .wav sound files
 import winsound        # plays .wav sound files
-from pathlib import Path
 
 import paths
 

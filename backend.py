@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -134,9 +135,21 @@ def current_mode(root=ROOT):
     return "cpu" if saved.get("cpu_only") else "gpu"   # older settings file
 
 
+def qwen_extra_args(root=ROOT):
+    """Extra options for tts-server.exe, from voices/settings.json: "qwen_args": "--clamp-fp16"."""
+    try:
+        return shlex.split(str(load_settings(root).get("qwen_args", "")), posix=False)
+    except ValueError:
+        return []
+
+
 def alias_for(root=ROOT, mode=None):
-    """The name we give the running model, e.g. voice-pocket-cpu. It tells us what is loaded."""
-    return f"voice-{current_engine(root)}-{mode or current_mode(root)}"
+    """The name we give the running model, e.g. voice-pocket-cpu. It tells us what is loaded.
+    For Qwen the extra options are part of the name, so changing them restarts the server."""
+    name = f"voice-{current_engine(root)}-{mode or current_mode(root)}"
+    if kind(root) == "qwen" and qwen_extra_args(root):
+        name += "-" + hashlib.sha1(" ".join(qwen_extra_args(root)).encode()).hexdigest()[:6]
+    return name
 
 
 def running_alias(root=ROOT):
@@ -306,11 +319,12 @@ def qwen_voice(clip, prepare, root=ROOT):
     return name
 
 
-def qwen_speech(voice, text, seed, root=ROOT, timeout=300):
+def qwen_speech(voice, text, seed, root=ROOT, timeout=300, temperature=None):
     """One message from tts-server. Returns the .wav bytes."""
     return _post_json("/v1/audio/speech",
                       {"input": text, "voice": voice, "language": qwen_language(root),
-                       "response_format": "wav", "seed": seed}, root, timeout)
+                       "response_format": "wav", "seed": seed,
+                       **({"temperature": temperature} if temperature else {})}, root, timeout)
 
 
 def _post_json(path, body, root=ROOT, timeout=300):
@@ -335,7 +349,8 @@ def command(root=ROOT, mode="gpu", tuned=True):
         talker, codec = qwen_files(root)
         return [str(qwen_exe(QWEN_EXE, root)),
                 "--model", str(talker), "--codec", str(codec),
-                "--alias", alias_for(root, mode), "--port", str(QWEN_PORT)]
+                "--alias", alias_for(root, mode), "--port", str(QWEN_PORT)] + \
+               (["--device", "CPU"] if mode == "cpu" else []) + qwen_extra_args(root)
     cmd = [str(root / "bin" / SERVER_EXE),
            "--model", str(root / "models" / profile(root)["model"]),
            "--mmproj", str(root / "models" / profile(root)["mmproj"]),

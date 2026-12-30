@@ -354,7 +354,7 @@ def main():
             self.mode = "finished"
             self.text.config(text="All screens are recorded. Nice work!")
             self.set_status(f"{self.minutes():.1f} minutes recorded. Close this window. "
-                            "Next: py make_manifest.py \"YourName\"", "#2a7a3f")
+                            "Next (only for training): py training\\make_manifest.py \"YourName\"", "#2a7a3f")
 
         def close(self):
             if self.stream:

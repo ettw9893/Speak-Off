@@ -1,7 +1,7 @@
 """Voice engine: finds the recorded voices and turns text into speech.
 
-Needs only standard Python. It runs the same llama-tts.exe command that
-test_voice.bat uses.
+Needs only standard Python. If the loaded voice model is not available, it falls back
+to running llama-tts.exe once per message (slow).
 """
 import array
 import base64
@@ -23,7 +23,7 @@ TTS_EXE = "llama-tts.exe"
 TIMEOUT = 180   # seconds to wait for one message before giving up
 
 # Used when an emotion has no recording: the neutral recording is used
-# and the emotion is spoken as a direction (test 3 in test_voice.bat).
+# and the emotion is spoken as a direction (VoxCPM2 only).
 DIRECTIONS = {
     "neutral": "",
     "happy": "(happy, cheerful)",
@@ -277,11 +277,124 @@ def seconds_in(audio):
         return None
 
 
+QWEN_REF_SECONDS = (4, 12)      # a good Qwen3-TTS sample: one or two clean sentences
+QWEN_REF_WORDS_PER_SEC = (1.5, 4.5)   # a normal reading pace; far outside it, the text does not match the audio
+_logged_refs = set()
+
+
+def wav_seconds(path):
+    try:
+        with wave.open(str(path), "rb") as file:
+            return file.getnframes() / file.getframerate()
+    except (wave.Error, EOFError, OSError, ZeroDivisionError):
+        return None
+
+
+def qwen_clip(clip, root=ROOT):
+    """Qwen3-TTS copes badly with a long sample or one whose transcript does not match the audio:
+    it never stops talking. So use a short recording (about 8 s) whose transcript fits its length.
+    A file can be forced in voices/settings.json: "qwen_clip": "name.wav" (in the person's folder)."""
+    folder = Path(clip).parent
+    forced = backend.load_settings(root).get("qwen_clip")
+    best = None
+    if forced and (folder / forced).exists() and (folder / forced).with_suffix(".txt").exists():
+        best = folder / forced
+    else:
+        for wav in sorted(folder.glob("*.wav")):
+            try:
+                words = len(wav.with_suffix(".txt").read_text(encoding="utf-8").split())
+            except OSError:
+                continue
+            seconds = wav_seconds(wav)
+            if not seconds or not words:
+                continue
+            if not (QWEN_REF_SECONDS[0] <= seconds <= QWEN_REF_SECONDS[1]):
+                continue
+            if not (QWEN_REF_WORDS_PER_SEC[0] <= words / seconds <= QWEN_REF_WORDS_PER_SEC[1]):
+                continue
+            if best is None or abs(seconds - 8) < best[0]:
+                best = (abs(seconds - 8), wav)
+        best = best[1] if best else None
+    chosen = best or Path(clip)
+    if chosen not in _logged_refs:
+        _logged_refs.add(chosen)
+        try:
+            words = len(chosen.with_suffix(".txt").read_text(encoding="utf-8").split())
+        except OSError:
+            words = 0
+        seconds = wav_seconds(chosen) or 0
+        note = "" if best else "  (no short clip with a matching transcript was found!)"
+        log_line(f"Qwen3-TTS sample: {chosen.name}, {seconds:.1f} s, {words} words{note}")
+    return chosen
+
+
+POLISH = dict(keep_start=0.08, keep_end=0.12, pad_end=0.35)   # seconds
+
+
+def polish_wav(audio, root=ROOT):
+    """Qwen3-TTS output: cut long silence at the start (it makes playback feel late), and end with
+    a short silence, so a player does not clip the last word. Anything unexpected is returned as it was."""
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as source:
+            rate, channels, width = source.getframerate(), source.getnchannels(), source.getsampwidth()
+            raw = source.readframes(source.getnframes())
+    except (wave.Error, EOFError):
+        return audio
+    if width != 2 or channels != 1 or rate <= 0:
+        return audio
+    samples = array.array("h", raw[:len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return audio
+    limit = max(150, max(max(samples), -min(samples)) // 40)    # about 32 dB under the loudest point
+    first = next((i for i, v in enumerate(samples) if abs(v) > limit), None)
+    if first is None:
+        return audio
+    last = len(samples) - 1 - next(i for i, v in enumerate(reversed(samples)) if abs(v) > limit)
+    start = max(0, first - int(POLISH["keep_start"] * rate))
+    end = min(len(samples), last + int(POLISH["keep_end"] * rate))
+    body = samples[start:end]
+    body.extend(array.array("h", [0]) * int(POLISH["pad_end"] * rate))
+    log_line(f"Polished the take: cut {start / rate:.2f} s of silence at the start and "
+             f"{(len(samples) - end) / rate:.2f} s at the end; it is {len(body) / rate:.2f} s long now.")
+    wanted = backend.load_settings(root).get("qwen_output_rate", 48000)
+    if wanted == 2 * rate:      # 24 kHz -> 48 kHz (a rate every sound device and player uses natively)
+        doubled = array.array("h", [0]) * (2 * len(body))
+        for i, value in enumerate(body):
+            following = body[i + 1] if i + 1 < len(body) else value
+            doubled[2 * i] = value
+            doubled[2 * i + 1] = (value + following) // 2
+        body, rate = doubled, wanted
+        log_line("The take was converted to 48 kHz.")
+    if sys.byteorder == "big":
+        body.byteswap()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(rate)
+        target.writeframes(body.tobytes())
+    return out.getvalue()
+
+
+def save_last(raw, polished, root=ROOT):
+    """Keep the last Qwen3-TTS take as files, to listen to when something sounds wrong."""
+    try:
+        Path(root, "last_speech_raw.wav").write_bytes(raw)
+        Path(root, "last_speech.wav").write_bytes(polished)
+    except OSError:
+        pass
+
+
 def _render(text, direction, clip, seed, root=ROOT):
     """One take from whichever engine is loaded."""
     if backend.kind(root) == "qwen":
+        clip = qwen_clip(clip, root)
         voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
-        return backend.qwen_speech(voice, direction + text, seed, root)
+        if text.rstrip()[-1:] not in (".", "!", "?", "\u2026", ",", ";", ":"):
+            text = text.rstrip() + "."      # a sentence without an ending is more likely to be cut off
+        return backend.qwen_speech(voice, direction + text, seed, root, temperature=_tune.get("temperature"))
     return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
                         "seed": seed})
 
@@ -290,8 +403,10 @@ def _speak_with_model(text, direction, clip, root=ROOT):
     """Use the model that is already loaded. Re-render a runaway take."""
     words = len(text.split())
     best = None
-    for attempt in range(RETRIES + 1):
-        seed = SEED + attempt
+    qwen = backend.kind(root) == "qwen"
+    # Qwen3-TTS: a take that never stops costs about a minute; the same sample will do it again.
+    for attempt in range(1 if qwen else RETRIES + 1):
+        seed = _tune.get("seed", SEED) + attempt
         audio = _render(text, direction, clip, seed, root)
         length = seconds_in(audio)
         if words < 3 or length is None:
@@ -299,6 +414,9 @@ def _speak_with_model(text, direction, clip, root=ROOT):
         rate = length / words
         if SEC_PER_WORD[0] <= rate <= SEC_PER_WORD[1]:
             return audio
+        if qwen:
+            log_line(f"Odd take ({rate:.2f} s per word); Qwen3-TTS did not stop. Not trying again.")
+            raise RuntimeError("Qwen3-TTS did not stop speaking. Try a shorter, clearer sample recording.")
         log_line(f"Odd take ({rate:.2f} s per word) with seed {seed}; trying again.")
         off = abs(rate - 0.33)
         if best is None or off < best[0]:
@@ -327,7 +445,33 @@ def _speak_with_program(text, direction, clip, root):
         return out.read_bytes()
 
 
-def speak(text, voice, root=ROOT):
+# Instant replay: recently spoken messages, kept in memory until the program closes.
+_replay = {}                    # key -> .wav bytes, oldest first
+REPLAY_MAX = 50                 # messages
+REPLAY_BYTES = 50_000_000
+
+
+def replay_key(text, voice, clip, direction, root=ROOT):
+    """Everything that changes how a message sounds. A new recording or setting gives a new key."""
+    settings = {k: v for k, v in backend.load_settings(root).items() if k not in ("presets", "vram_measured", "pace", "default_voice")}
+    try:
+        recordings = tuple((w.name, w.stat().st_mtime_ns) for w in sorted(Path(clip).parent.glob("*.*")))
+    except OSError:
+        recordings = ()
+    return (str(root), text, voice, str(clip), direction, recordings, backend.alias_for(root),
+            repr(sorted(settings.items())))
+
+
+def remember(key, audio):
+    _replay[key] = audio
+    while _replay and (len(_replay) > REPLAY_MAX or sum(map(len, _replay.values())) > REPLAY_BYTES):
+        del _replay[next(iter(_replay))]
+
+
+_tune = {}                      # seed and temperature of the message being made
+
+
+def speak(text, voice, root=ROOT, tune=None):
     """Return the spoken message as the bytes of a .wav file."""
     text = " ".join(text.split())
     if not text:
@@ -335,8 +479,19 @@ def speak(text, voice, root=ROOT):
     root = Path(root)
     clip, direction = resolve(voice, root)
     started = time.time()
+    if tune is None:              # Izabela: use what was saved in this person's preset
+        tune = backend.load_settings(root).get("presets", {}).get(voice.rpartition(" - ")[0] or voice, {})
+    tune = {"seed": tune.get("seed", SEED), "temperature": tune.get("temperature")}
+    key = replay_key(text, voice, clip, direction, root) + (repr(tune),)
+    audio = _replay.pop(key, None)
+    if audio is not None:
+        remember(key, audio)          # now the newest, so it is kept longest
+        log_line(f"Replayed '{voice}' ({len(text.split())} words) from memory.")
+        return audio
     try:
         with _one_at_a_time:
+            _tune.clear()
+            _tune.update(tune)
             if backend.state == "ready":
                 try:
                     audio = _speak_with_model(text, direction, clip, root)
@@ -357,10 +512,15 @@ def speak(text, voice, root=ROOT):
     except Exception as problem:
         log_line(f"FAILED '{voice}': {problem}")
         raise
+    if backend.kind(root) == "qwen":
+        raw = audio
+        audio = polish_wav(raw, root)
+        save_last(raw, audio, root)
     took = time.time() - started
     length = seconds_in(audio)
     speed = f", {took / length:.1f}x as long as the speech" if length else ""
     log_line(f"Spoke '{voice}' ({len(text.split())} words) in {took:.1f} s{speed}.")
+    remember(key, audio)
     return audio
 
 

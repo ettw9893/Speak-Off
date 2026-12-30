@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-echo Building MyVoiceEngine.exe ...
+echo Building SpeakOff.exe ...
 echo.
 
 set "PY=python"
@@ -10,18 +10,19 @@ where python >nul 2>nul || set "PY=py"
   goto end
 )
 
-%PY% -m pip install --upgrade pyinstaller
+%PY% -m pip install --upgrade pyinstaller miniaudio tkinterdnd2
 if errorlevel 1 goto failed
 
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name MyVoiceEngine ^
+  --name SpeakOff ^
+  --hidden-import _miniaudio --hidden-import _cffi_backend --collect-all tkinterdnd2 ^
   --add-data "recording_script.json;." ^
   app.py
 if errorlevel 1 goto failed
 
-copy /y "dist\MyVoiceEngine.exe" "MyVoiceEngine.exe" >nul
+copy /y "dist\SpeakOff.exe" "SpeakOff.exe" >nul
 echo.
-echo Done: MyVoiceEngine.exe is in this folder, next to bin, models and voices.
+echo Done: SpeakOff.exe is in this folder, next to bin, models and voices.
 echo Double-click it instead of start.bat.
 goto end
 

@@ -4,6 +4,7 @@ Everything is drawn on canvases (rounded buttons, pills, slider, waveform) so it
 looks the same on every Windows PC and inside the built .exe.
 """
 import array
+import ctypes
 import io
 import tkinter as tk
 import wave
@@ -50,6 +51,17 @@ def text_width(text, size=10, weight="normal"):
     return tkfont.Font(family=FONT, size=size, weight=weight).measure(text)
 
 
+def dark_title_bar(window):
+    """Make the Windows title bar dark too (Windows 10 2004 or newer; ignored elsewhere)."""
+    try:
+        window.update_idletasks()
+        handle = ctypes.windll.user32.GetParent(window.winfo_id())
+        on = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(on), ctypes.sizeof(on))
+    except (AttributeError, OSError):
+        pass
+
+
 # ----- buttons and pills -----
 class RButton(tk.Canvas):
     """Rounded button. style: outline, primary or pill (a pill can be .selected)."""
@@ -66,6 +78,16 @@ class RButton(tk.Canvas):
         self.bind("<Enter>", self._enter)
         self.bind("<Leave>", self._leave)
         self.bind("<Button-1>", self._click)
+        self.focused = False
+        self.config(takefocus=1)                    # reachable with Tab
+        self.bind("<FocusIn>", lambda event: self._focus(True))
+        self.bind("<FocusOut>", lambda event: self._focus(False))
+        self.bind("<space>", self._click)
+        self.bind("<Return>", self._click)
+        self.draw()
+
+    def _focus(self, value):
+        self.focused = value
         self.draw()
 
     def _enter(self, _event):
@@ -107,7 +129,8 @@ class RButton(tk.Canvas):
         self.delete("all")
         fill, outline, ink = self.colours()
         round_rect(self, 1, 1, self.w - 1, self.h - 1, self.h / 2 if self.style == "pill" else S(8),
-                   fill=fill, outline=outline, width=1)
+                   fill=fill, outline=ACCENT if self.focused else outline,
+                   width=2 if self.focused else 1)
         self.config(cursor="hand2" if self.enabled else "arrow")
         if self.icon == "trash":
             self.draw_trash(ink)
@@ -263,8 +286,13 @@ class Waveform(tk.Canvas):
         self.peaks, self.progress = list(peaks), 0.0
         self.draw()
 
+    def fraction_at(self, x):
+        """Which point of the sound is under this x position."""
+        step = S(8)
+        return min(1.0, max(0.0, x / (max(8, int(self.w // step)) * step)))
+
     def set_progress(self, fraction):
-        if abs(fraction - self.progress) > 0.004:
+        if fraction != self.progress:
             self.progress = fraction
             self.draw()
 
@@ -285,6 +313,9 @@ class Waveform(tk.Canvas):
             height = max(S(2), value * top)
             x = i * step + step / 2
             self.create_line(x, mid - height, x, mid + height, fill=colour, width=S(2), capstyle="round")
+        if self.peaks and self.progress:        # the exact position
+            x = self.progress * count * step
+            self.create_line(x, 0, x, S(44), fill=ACCENT, width=S(2))
 
 
 def wave_peaks(audio, buckets=160):
@@ -326,7 +357,7 @@ class PlayButton(tk.Canvas):
         self.draw()
 
     def set_mode(self, mode):
-        """play, stop or busy."""
+        """play, pause, stop or busy."""
         if mode != self.mode:
             self.mode = mode
             self.draw()
@@ -336,7 +367,10 @@ class PlayButton(tk.Canvas):
         s = self.size
         self.create_oval(2, 2, s - 2, s - 2, outline="#7a7a7a" if self.hover else "#5a5a5a", width=1)
         c = s / 2
-        if self.mode == "stop":
+        if self.mode == "pause":
+            for left in (c - S(6), c + S(2)):
+                self.create_rectangle(left, c - S(7), left + S(4), c + S(7), fill=TEXT, outline="")
+        elif self.mode == "stop":
             self.create_rectangle(c - S(6), c - S(6), c + S(6), c + S(6), fill=TEXT, outline="")
         elif self.mode == "busy":
             self.create_text(c, c, text="\u2026", fill=MUTED, font=(FONT, 14, "bold"))

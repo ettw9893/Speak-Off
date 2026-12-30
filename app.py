@@ -1,4 +1,4 @@
-"""My Voice Engine: the main window. Needs only standard Python.
+"""Speak-Off: the main window. Needs only standard Python.
 
 It runs the server that Izabela talks to, shows what is ready, and lets you
 try a voice and an emotion yourself.
@@ -12,15 +12,21 @@ import sys
 import threading
 import time
 import tkinter as tk
-from pathlib import Path
 from tkinter import messagebox, ttk
 
 import backend
+import downloader
+import get_engines
 import engine
+import logs
+import panels
 import paths
+import player
 import recorder
 import server
+import studio
 import ui
+import voices_ui
 from ui import (ACCENT, AMBER, BG, FIELD, FONT, GREEN, GREEN_BG, LINE, MUTED, PANEL, RED, S,
                 TEXT)
 
@@ -70,7 +76,8 @@ def clip_seconds(path):
         return None
 
 
-class App(tk.Tk):
+class App(panels.Panels, studio.Studio, voices_ui.Sidebar, tk.Tk):
+    mode_names = MODE_NAMES
     def __init__(self):
         try:   # sharp text on high-resolution screens
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -78,18 +85,18 @@ class App(tk.Tk):
             pass
         super().__init__()
         ui.set_scale(self.winfo_fpixels("1i") / 96)
-        self.title("My Voice Engine")
+        self.title("Speak-Off")
         self.configure(bg=BG)
-        self.geometry(f"{S(900)}x{S(660)}")
-        self.minsize(S(820), S(620))
+        tall = min(S(760), self.winfo_screenheight() - 80)
+        self.geometry(f"{S(900)}x{tall}")
+        self.minsize(S(820), min(S(700), tall))
 
         self.jobs = queue.Queue()      # things background threads want the window to do
         self.server = None
         self.loading = False
         self.generating = False
         self.playing = False
-        self.play_token = 0
-        self.play_started = 0.0
+        self.player = player.Player()
         self.izabela_state = None      # is Izabela running?
         self.checking = False
         self.vram_value = None
@@ -103,9 +110,15 @@ class App(tk.Tk):
         self.pill_buttons = {}
 
         self.style_widgets()
+        self.stopping = self.verified = False
         self.build_header()
+        self.build_server_row()
         self.build_footer()      # packed first so it keeps its place at the bottom
+        self.build_vram_row()
         self.build_body()
+        self.build_file_panel()
+        self.build_studio()
+        self.build_sidebar()
 
         backend.on_log = engine.log_line
         self.start_server()
@@ -115,6 +128,40 @@ class App(tk.Tk):
         self.refresh()
         self.poll()
         self.protocol("WM_DELETE_WINDOW", self.close)
+        ui.dark_title_bar(self)
+        self.engine_window = None
+        self.logs_window = None
+        if not any(downloader.installed(k) for k in backend.PROFILES):
+            self.after(500, self.open_engines)     # first run: nothing to speak with yet
+
+    def open_engines(self):
+        if self.engine_window and self.engine_window.winfo_exists():
+            self.engine_window.lift()
+            return
+        self.engine_window = get_engines.GetEngines(self, self.engine_installed)
+
+    def open_logs(self):
+        """Show or hide the drawer, widening the window to make room when the screen allows."""
+        width = self.winfo_width()
+        if self.logs_window and self.logs_window.winfo_ismapped():
+            self.logs_window.pack_forget()
+            self.geometry(f"{max(S(820), width - S(380))}x{self.winfo_height()}")
+            return
+        if not self.logs_window:
+            self.logs_window = logs.Drawer(self)
+        self.geometry(f"{min(width + S(380), self.winfo_screenwidth())}x{self.winfo_height()}")
+        self.logs_window.pack(side="right", fill="y", before=self.list_frame.master.master)
+
+    def engine_installed(self, key):
+        """Load the new engine, unless the chosen one already works."""
+        current = backend.current_engine()
+        if key != current and downloader.installed(current):
+            return
+        if self.loading:           # try again when the running load has finished
+            self.after(1000, self.engine_installed, key)
+            return
+        self.which.set(ENGINE_NAMES[key])
+        self.load_model()
 
     # ----- building the window -----
     def style_widgets(self):
@@ -149,7 +196,9 @@ class App(tk.Tk):
         self.badge.pack(side="right")
         link = self.label(inner, f"{server.ADDRESS}   (click to copy)", 9, MUTED, cursor="hand2")
         link.pack(side="right", padx=(0, S(14)))
-        link.bind("<Button-1>", lambda event: self.copy(server.ADDRESS, "Address copied. Put it in Izabela (custom engine)."))
+        link.bind("<Button-1>", lambda event: self.copy_address(link))
+        opener = ui.RButton(inner, "\u2197", self.open_address, width=30, height=26)
+        opener.pack(side="right", padx=(0, S(8)), before=link)
         tk.Frame(self, bg=LINE, height=1).pack(side="top", fill="x")
 
     def build_footer(self):
@@ -163,13 +212,13 @@ class App(tk.Tk):
         self.which = ttk.Combobox(inner, state="readonly", width=21, font=(FONT, 10),
                                   values=[ENGINE_NAMES[k] for k in backend.PROFILES])
         self.which.pack(side="left", padx=(S(6), S(14)))
-        self.which.bind("<<ComboboxSelected>>", lambda event: self.load_model())
+        self.which.bind("<<ComboboxSelected>>", lambda event: self.load_model(ask=True))
 
         self.label(inner, "Device", 9, MUTED).pack(side="left")
         self.where = ttk.Combobox(inner, state="readonly", width=22, font=(FONT, 10),
                                   values=[MODE_NAMES[k] for k in backend.MODES])
         self.where.pack(side="left", padx=(S(6), 0))
-        self.where.bind("<<ComboboxSelected>>", lambda event: self.load_model())
+        self.where.bind("<<ComboboxSelected>>", lambda event: self.load_model(ask=True))
 
         self.status_text = self.label(inner, "Model not loaded", 9, MUTED)
         self.status_text.pack(side="right")
@@ -194,7 +243,11 @@ class App(tk.Tk):
         self.list_frame = tk.Frame(left, bg=BG)
         self.list_frame.pack(fill="x", padx=S(12))
         add = ui.RButton(left, "+  Add voice", self.open_recorder, width=190, bg=BG)
-        add.pack(anchor="w", padx=S(20), pady=S(14))
+        add.pack(anchor="w", padx=S(20), pady=(S(14), S(8)))
+        show_logs = ui.RButton(left, "Logs", self.open_logs, width=190, bg=BG)
+        show_logs.pack(anchor="w", padx=S(20))
+        get = ui.RButton(left, "Get engines", self.open_engines, width=190, bg=BG)
+        get.pack(side="bottom", anchor="w", padx=S(20), pady=S(14))
         tk.Frame(body, bg=LINE, width=1).pack(side="left", fill="y")
 
         # right: the chosen voice
@@ -253,10 +306,13 @@ class App(tk.Tk):
         inner.pack(fill="x", padx=S(14), pady=S(12))
         self.play_button = ui.PlayButton(inner, self.play_clicked)
         self.play_button.pack(side="left")
-        self.length_label = self.label(inner, "", 9, MUTED, bg=FIELD, width=7, anchor="e")
+        self.length_label = self.label(inner, "", 9, MUTED, bg=FIELD, width=13, anchor="e")
         self.length_label.pack(side="right")
         self.wave = ui.Waveform(inner)
         self.wave.pack(side="left", fill="x", expand=True, padx=S(14))
+        self.wave.config(cursor="hand2")
+        self.wave.bind("<Button-1>", self.seek)
+        self.wave.bind("<B1-Motion>", self.seek)
 
         actions = tk.Frame(pad, bg=PANEL)
         actions.pack(fill="x", side="bottom")
@@ -299,7 +355,7 @@ class App(tk.Tk):
         try:
             self.server = server.start(log=self.tell)
         except OSError:
-            self.tell("Could not start the server. Is My Voice Engine already open?", True)
+            self.tell("Could not start the server. Is Speak-Off already open?", True)
             self.server = None
 
     def sync_controls(self):
@@ -319,7 +375,7 @@ class App(tk.Tk):
             self.sample_caption.config(text="Voice sample sent with each message")
             self.sample_value.config(text=f"{engine.REFERENCE_CHOICES[self.sample_key()][0]} s")
 
-    def load_model(self):
+    def load_model(self, ask=False):
         """(Re)load the voice model in the background. Takes a while."""
         if self.loading:
             self.sync_controls()
@@ -329,12 +385,17 @@ class App(tk.Tk):
         chosen = next(k for k, name in MODE_NAMES.items() if name == self.where.get())
         self.loading = True
         backend.save_settings({"engine": engine_key, "mode": chosen})
+        if ask:
+            self.confirm_memory()
+            chosen = next(k for k, name in MODE_NAMES.items() if name == self.where.get())
+            backend.save_settings({"mode": chosen})
         self.sync_controls()
         threading.Thread(target=self.load_job, args=(backend.current_mode(),), daemon=True).start()
 
     def load_job(self, mode):
         backend.stop()
         engine.log_line(f"Loading the voice model ({backend.current_engine()}, mode: {mode}).")
+        before = backend.vram()
         ok = backend.start(mode=mode)
         engine.log_line("Voice model ready." if ok else f"Voice model failed: {backend.error}")
         if ok:
@@ -342,6 +403,10 @@ class App(tk.Tk):
             memory = backend.vram() if mode != "cpu" else None
             if memory:
                 used, total = memory
+                if before and used - before[0] > 100:     # remember what this engine really took
+                    measured = backend.load_settings().get("vram_measured", {})
+                    measured[f"{backend.current_engine()}-{mode}"] = used - before[0]
+                    backend.save_settings({"vram_measured": measured})
                 engine.log_line(f"Graphics memory in use after loading: {used} of {total} MB.")
                 if total - used < 250:
                     self.tell(f"Graphics memory is nearly full ({used} of {total} MB). "
@@ -354,40 +419,23 @@ class App(tk.Tk):
             time.sleep(4)
 
     def close(self):
-        self.stop_play()
+        self.forget_audio()
         if self.server:
             self.server.shutdown()
         backend.stop()
         self.destroy()
 
     # ----- voices -----
-    def refresh_voices(self):
-        voices = engine.find_voices()
-        people = list(voices)
-        if people != self.people:
-            self.people = people
-            for row in self.rows.values():
-                row.destroy()
-            self.rows = {}
-            for name in people:
-                row = ui.VoiceRow(self.list_frame, name, self.select_person, selected=(name == self.person))
-                row.pack(fill="x", pady=1)
-                self.rows[name] = row
-        if self.person not in people:
-            self.select_person(people[0] if people else "")
-        else:
-            self.show_person(voices)
-
     def select_person(self, name):
         if name != self.person:
             self.stop_play()
             self.person = name
-            self.last = None
-            self.wave.set_peaks([])
+            self.forget_audio()
             self.length_label.config(text="")
             preset = backend.load_settings().get("presets", {}).get(name, {})
             self.emotion = preset.get("emotion", "neutral")
             self.set_text(preset.get("text") or PASSAGES["Short greeting"])
+            self.load_tuning(preset)
         for row_name, row in self.rows.items():
             row.set_selected(row_name == name)
         self.show_person(engine.find_voices())
@@ -490,7 +538,8 @@ class App(tk.Tk):
         if not self.person:
             return
         presets = backend.load_settings().get("presets", {})
-        presets[self.person] = {"emotion": self.emotion, "text": " ".join(self.text.get("1.0", "end").split())}
+        presets[self.person] = {"emotion": self.emotion, "text": " ".join(self.text.get("1.0", "end").split()),
+                                **self.draft()}
         backend.save_settings({"presets": presets})
         self.show_message(f"Preset saved for {self.person}: it comes back when you pick this voice.")
 
@@ -509,19 +558,19 @@ class App(tk.Tk):
         if not text:
             self.show_message("Type something to say first.", True)
             return
-        voice = self.current_voice_id()
-        key = (voice, text, engine.reference_seconds(), backend.current_engine(), backend.current_mode())
+        voice, tune = self.to_play()
+        key = (repr(tune), voice, text, engine.reference_seconds(), backend.current_engine(), backend.current_mode())
         if self.last and self.last["key"] == key:      # same message again: just play it
             self.start_playback()
             return
         self.generating = True
         self.generating_since = time.time()
         self.show_message("Working... the first message can take a while.")
-        threading.Thread(target=self.speak_job, args=(key, voice, text), daemon=True).start()
+        threading.Thread(target=self.speak_job, args=(key, voice, text, tune), daemon=True).start()
 
-    def speak_job(self, key, voice, text):
+    def speak_job(self, key, voice, text, tune):
         try:
-            audio = engine.speak(text, voice)
+            audio = engine.speak(text, voice, tune=tune)
             self.post(self.got_audio, key, audio, engine.seconds_in(audio), ui.wave_peaks(audio),
                       time.time() - self.generating_since)
         except Exception as problem:
@@ -529,8 +578,10 @@ class App(tk.Tk):
 
     def got_audio(self, key, audio, seconds, peaks, took):
         self.generating = False
-        self.last = {"key": key, "audio": audio, "seconds": seconds}
+        self.learn_pace(key[2], took)
+        self.last = {"key": key, "audio": audio, "seconds": seconds, "full": seconds}
         self.wave.set_peaks(peaks)
+        self.player.at = 0
         self.length_label.config(text=f"{seconds:.1f} s" if seconds else "")
         self.show_message(f"Made in {took:.1f} s.")
         self.start_playback()
@@ -540,36 +591,62 @@ class App(tk.Tk):
         self.show_message(f"Problem: {problem}", True)
 
     def start_playback(self):
-        self.play_token += 1
-        self.playing = True
-        self.play_started = time.time()
-        threading.Thread(target=self.play_job, args=(self.last["audio"], self.play_token), daemon=True).start()
-
-    def play_job(self, audio, token):
+        speed = float(self.speed.get()[:-1])
+        audio = studio.retime(self.last["audio"], speed)
         try:
-            import winsound
-            winsound.PlaySound(audio, winsound.SND_MEMORY)   # waits until it ends
-        except Exception as problem:
-            self.post(self.show_message, f"Problem: could not play the sound ({problem}).", True)
-        self.post(self.play_done, token)
+            place = self.player.fraction() if self.player.audio else 0.0
+            changed = audio != self.player.audio
+            self.player.load(audio)
+            if changed and self.last.get("started"):    # only the speed changed: keep the place
+                self.player.seek(place)
+            elif changed:
+                self.player.seek(self.wave.progress)    # where the bar was clicked before playing
+            self.last["started"] = True
+            self.player.play()
+            self.playing = True
+        except (RuntimeError, OSError, ValueError) as problem:
+            self.playback_failed(problem)
 
-    def play_done(self, token):
-        if token == self.play_token:
-            self.playing = False
-            self.wave.set_progress(0.0)
+    def playback_failed(self, problem):
+        self.playing = False
+        engine.log_line(f"Could not play the sound: {problem}")
+        self.show_message(f"Problem: could not play the sound ({problem}).", True)
 
     def stop_play(self):
-        if self.playing:
-            self.play_token += 1
-            self.playing = False
-            try:
-                import winsound
-                winsound.PlaySound(None, 0)
-            except Exception:
-                pass
-            self.wave.set_progress(0.0)
+        """Pause: the next press carries on from here."""
+        self.playing = False
+        try:
+            self.player.pause()
+        except (RuntimeError, OSError, ValueError) as problem:
+            self.playback_failed(problem)
 
-    # ----- keeping the window up to date -----
+    def forget_audio(self):
+        self.playing, self.last = False, None
+        try:
+            self.player.unload()
+        except (RuntimeError, OSError):
+            pass
+        self.wave.set_peaks([])
+
+    def seek(self, event):
+        """A click or drag on the bars."""
+        if not self.last or self.generating:
+            return
+        fraction = self.wave.fraction_at(event.x)
+        try:
+            if self.player.audio:
+                self.player.seek(fraction)
+                self.playing = self.player.playing
+        except (RuntimeError, OSError, ValueError) as problem:
+            self.playback_failed(problem)
+        self.show_position(fraction)
+
+    def show_position(self, fraction):
+        if self.last and self.player.length:
+            total = self.player.length / 1000
+            self.wave.set_progress(fraction)
+            self.length_label.config(text=f"{fraction * total:.1f} / {total:.1f} s")
+
     def poll(self):
         """Runs ten times a second: window jobs, the player, the buttons."""
         try:
@@ -578,9 +655,15 @@ class App(tk.Tk):
                 function(*args)
         except queue.Empty:
             pass
-        if self.playing and self.last and self.last["seconds"]:
-            self.wave.set_progress(min(1.0, (time.time() - self.play_started) / self.last["seconds"]))
-        self.play_button.set_mode("busy" if self.generating else "stop" if self.playing else "play")
+        if self.playing:
+            try:
+                self.show_position(self.player.fraction())
+                self.playing = self.player.playing
+                if not self.playing:
+                    self.show_position(0.0)
+            except (RuntimeError, OSError, ValueError) as problem:
+                self.playback_failed(problem)
+        self.play_button.set_mode("busy" if self.generating else "pause" if self.playing else "play")
         self.after(100, self.poll)
 
     def _check_izabela(self):
@@ -614,8 +697,9 @@ class App(tk.Tk):
             self.vram_text.config(text="n/a")
 
         missing = engine.missing_files()
+        missing = [m for m in missing if m.startswith("a recording")]    # files have their own pills
         if missing:
-            note = "Missing: " + ", ".join(missing) + ". README.md says where they go."
+            note = "Missing: " + ", ".join(missing) + "."
         elif backend.state == "failed":
             note = f"The voice model did not load: {backend.error} Messages will use the slow way."
         elif backend.state == "loading":
@@ -623,12 +707,13 @@ class App(tk.Tk):
         else:
             note = ""
         self.banner.config(text=note)
+        self.update_panels()
         self.refresh_voices()
         self.after(2000, self.refresh)
 
 
 def main():
-    if "--record" in sys.argv:          # MyVoiceEngine.exe --record
+    if "--record" in sys.argv:          # SpeakOff.exe --record
         recorder.main([a for a in sys.argv[1:] if a != "--record"])
         return
     try:

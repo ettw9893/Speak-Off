@@ -319,11 +319,12 @@ def qwen_voice(clip, prepare, root=ROOT):
     return name
 
 
-def qwen_speech(voice, text, seed, root=ROOT, timeout=300):
+def qwen_speech(voice, text, seed, root=ROOT, timeout=300, temperature=None):
     """One message from tts-server. Returns the .wav bytes."""
     return _post_json("/v1/audio/speech",
                       {"input": text, "voice": voice, "language": qwen_language(root),
-                       "response_format": "wav", "seed": seed}, root, timeout)
+                       "response_format": "wav", "seed": seed,
+                       **({"temperature": temperature} if temperature else {})}, root, timeout)
 
 
 def _post_json(path, body, root=ROOT, timeout=300):

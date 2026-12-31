@@ -1,4 +1,4 @@
-# Speak-Off (My Voice Engine)
+# Speak-Off
 
 Speak typed messages in your own cloned voice and use it in
 [Izabela Next](https://github.com/nature-heart-software/izabela). It is a separate program, not a fork of Izabela.
@@ -14,7 +14,13 @@ Windows only. Early version: expect rough edges.
 
 Qwen3-TTS works only from your recorded clips for emotion; it cannot be told "(happy)" in the text.
 
-## Set up (Windows)
+## Quick setup
+
+Open `SpeakOff.exe` and press **Get engines** (it opens by itself the first time), then **Install**.
+It downloads the files into `bin` and `models`. Qwen3-TTS also needs its program: run `setup_qwencpp.bat`
+once, or set `QWEN_RELEASE` in `downloader.py` before building the .exe.
+
+## Manual setup (Windows)
 
 1. Install Python from python.org (tick "Add python.exe to PATH").
 2. Download this repository (green **Code** button, then **Download ZIP**) and unzip it.
@@ -50,7 +56,7 @@ Recordings go in `voices/<your name>/`. Each needs its `.txt` transcript next to
 
 ## Use
 
-Double-click `start.bat` (or `MyVoiceEngine.exe`, see below). The window has:
+Double-click `start.bat` (or `SpeakOff.exe`, see below). The window has:
 
 - **Left:** your voices. **Right:** pick a test passage or type your own, pick an emotion, press play.
 - Footer: **Engine** (Pocket / Qwen3-TTS / VoxCPM2) and **Device** (graphics card, mixed, or processor; Qwen has no mixed).
@@ -72,7 +78,7 @@ direction like `(excited, energetic)`.
 
 ## Making the .exe
 
-Double-click `build_exe.bat`, then keep `MyVoiceEngine.exe` in this folder next to `bin`, `models` and `voices`.
+Double-click `build_exe.bat`, then keep `SpeakOff.exe` in this folder next to `bin`, `models` and `voices`.
 Windows Defender may complain about a new single-file .exe; choose "Run anyway". Rebuild after changing any `.py` file.
 
 ## Settings (`voices/settings.json`)
@@ -107,8 +113,14 @@ The window writes `engine`, `mode` and `reference`. Others you can add by hand (
 | `paths.py` | Finds the program's folder (scripts and .exe) |
 | `recorder.py`, `record.bat`, `recording_script.json` | The Stella recorder |
 | `auto_recorder.py`, `auto_record.bat`, `harvard.txt` | The hands-free recorder |
+| `health.py`, `panels.py` | File checks, engine controls, graphics memory warning |
+| `player.py` | Plays generated audio: pause, resume, click to seek |
+| `logs.py` | The **Logs** drawer and diagnostics |
+| `voices_ui.py` | Voice cards, search, preset export/import. Right-click a voice to make it the default |
+| `studio.py`, `audio_import.py` | Testing tools and audio import |
+| `downloader.py`, `get_engines.py` | The **Get engines** window |
 | `setup_qwencpp.bat` | Builds and installs the Qwen3-TTS engine |
-| `build_exe.bat` | Builds `MyVoiceEngine.exe` |
+| `build_exe.bat` | Builds `SpeakOff.exe` |
 | `training/` | Experimental voice training (below) |
 
 ## Training (experimental)

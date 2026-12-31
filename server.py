@@ -36,6 +36,9 @@ def make_handler(root, log):
             self.send_header("Access-Control-Allow-Headers", "*")
             self.end_headers()
 
+        def do_GET(self):     # the "open in browser" button and the connection test
+            self.send(200, b"<h3>Speak-Off voice server is running.</h3>", "text/html")
+
         def do_POST(self):
             try:
                 size = int(self.headers.get("Content-Length") or 0)

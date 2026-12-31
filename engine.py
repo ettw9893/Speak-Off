@@ -394,7 +394,7 @@ def _render(text, direction, clip, seed, root=ROOT):
         voice = backend.qwen_voice(clip, to_24k_mono_wav, root)
         if text.rstrip()[-1:] not in (".", "!", "?", "\u2026", ",", ";", ":"):
             text = text.rstrip() + "."      # a sentence without an ending is more likely to be cut off
-        return backend.qwen_speech(voice, direction + text, seed, root)
+        return backend.qwen_speech(voice, direction + text, seed, root, temperature=_tune.get("temperature"))
     return backend.tts({"input": direction + text, "speaker_ref_b64": reference_b64(clip, root),
                         "seed": seed})
 
@@ -406,7 +406,7 @@ def _speak_with_model(text, direction, clip, root=ROOT):
     qwen = backend.kind(root) == "qwen"
     # Qwen3-TTS: a take that never stops costs about a minute; the same sample will do it again.
     for attempt in range(1 if qwen else RETRIES + 1):
-        seed = SEED + attempt
+        seed = _tune.get("seed", SEED) + attempt
         audio = _render(text, direction, clip, seed, root)
         length = seconds_in(audio)
         if words < 3 or length is None:
@@ -445,7 +445,33 @@ def _speak_with_program(text, direction, clip, root):
         return out.read_bytes()
 
 
-def speak(text, voice, root=ROOT):
+# Instant replay: recently spoken messages, kept in memory until the program closes.
+_replay = {}                    # key -> .wav bytes, oldest first
+REPLAY_MAX = 50                 # messages
+REPLAY_BYTES = 50_000_000
+
+
+def replay_key(text, voice, clip, direction, root=ROOT):
+    """Everything that changes how a message sounds. A new recording or setting gives a new key."""
+    settings = {k: v for k, v in backend.load_settings(root).items() if k not in ("presets", "vram_measured", "pace", "default_voice")}
+    try:
+        recordings = tuple((w.name, w.stat().st_mtime_ns) for w in sorted(Path(clip).parent.glob("*.*")))
+    except OSError:
+        recordings = ()
+    return (str(root), text, voice, str(clip), direction, recordings, backend.alias_for(root),
+            repr(sorted(settings.items())))
+
+
+def remember(key, audio):
+    _replay[key] = audio
+    while _replay and (len(_replay) > REPLAY_MAX or sum(map(len, _replay.values())) > REPLAY_BYTES):
+        del _replay[next(iter(_replay))]
+
+
+_tune = {}                      # seed and temperature of the message being made
+
+
+def speak(text, voice, root=ROOT, tune=None):
     """Return the spoken message as the bytes of a .wav file."""
     text = " ".join(text.split())
     if not text:
@@ -453,8 +479,19 @@ def speak(text, voice, root=ROOT):
     root = Path(root)
     clip, direction = resolve(voice, root)
     started = time.time()
+    if tune is None:              # Izabela: use what was saved in this person's preset
+        tune = backend.load_settings(root).get("presets", {}).get(voice.rpartition(" - ")[0] or voice, {})
+    tune = {"seed": tune.get("seed", SEED), "temperature": tune.get("temperature")}
+    key = replay_key(text, voice, clip, direction, root) + (repr(tune),)
+    audio = _replay.pop(key, None)
+    if audio is not None:
+        remember(key, audio)          # now the newest, so it is kept longest
+        log_line(f"Replayed '{voice}' ({len(text.split())} words) from memory.")
+        return audio
     try:
         with _one_at_a_time:
+            _tune.clear()
+            _tune.update(tune)
             if backend.state == "ready":
                 try:
                     audio = _speak_with_model(text, direction, clip, root)
@@ -483,6 +520,7 @@ def speak(text, voice, root=ROOT):
     length = seconds_in(audio)
     speed = f", {took / length:.1f}x as long as the speech" if length else ""
     log_line(f"Spoke '{voice}' ({len(text.split())} words) in {took:.1f} s{speed}.")
+    remember(key, audio)
     return audio
 
 

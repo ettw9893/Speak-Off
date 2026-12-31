@@ -15,6 +15,8 @@ if errorlevel 1 goto failed
 
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name SpeakOff ^
+  --icon speakoff.ico ^
+  --add-data "speakoff.ico;." ^
   --hidden-import _miniaudio --hidden-import _cffi_backend --collect-all tkinterdnd2 ^
   --add-data "recording_script.json;." ^
   app.py

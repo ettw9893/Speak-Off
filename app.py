@@ -86,6 +86,10 @@ class App(panels.Panels, studio.Studio, voices_ui.Sidebar, tk.Tk):
         super().__init__()
         ui.set_scale(self.winfo_fpixels("1i") / 96)
         self.title("Speak-Off")
+        try:   # the window icon (the .exe's own icon is set by build_exe.bat)
+            self.iconbitmap(str(paths.bundled("speakoff.ico")))
+        except tk.TclError:
+            pass
         self.configure(bg=BG)
         tall = min(S(760), self.winfo_screenheight() - 80)
         self.geometry(f"{S(900)}x{tall}")
